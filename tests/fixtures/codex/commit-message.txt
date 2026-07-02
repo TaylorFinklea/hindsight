@@ -1,0 +1,3 @@
+hindsight-m2-codex: file parser
+
+Body from file fixture.
