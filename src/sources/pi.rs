@@ -82,7 +82,9 @@
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// A parser gap discovered while reading a pi session or observability transcript.
@@ -856,6 +858,45 @@ pub fn parse_observability(
     result
 }
 
+/// Discover pi session JSONL files below a sessions root (recursive).
+///
+/// pi lays sessions out as `~/.pi/agent/sessions/<slug>/<ts>_<id>.jsonl`; a
+/// recursive walk for `.jsonl` files matches that nesting. Files are returned
+/// sorted for stable ordering.
+pub fn discover_session_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    visit_jsonl(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// Discover pi observability JSONL files below a logs root (recursive).
+///
+/// Observability logs live as `~/.pi/agent/logs/session-<id>.jsonl`; a
+/// recursive walk for `.jsonl` files matches. Files are returned sorted.
+pub fn discover_observability_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    visit_jsonl(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn visit_jsonl(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.is_file() {
+        if path.extension().and_then(OsStr::to_str) == Some("jsonl") {
+            files.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        visit_jsonl(&entry?.path(), files)?;
+    }
+    Ok(())
+}
+
 fn usage_from_agent_end(record: &Value) -> Usage {
     let usage = record.get("usage");
     Usage {
@@ -1388,5 +1429,40 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EventKind::SessionStart && e.source == Source::PiObservability)
         );
+    }
+
+    #[test]
+    fn discover_session_files_walks_the_fixtures_root_for_jsonl() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-session");
+
+        let files = discover_session_files(&root).expect("discover fixtures");
+
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert!(names.contains(&"session.jsonl".to_string()));
+        assert!(!names.contains(&"commit-message.txt".to_string()));
+    }
+
+    #[test]
+    fn discover_observability_files_walks_the_fixtures_root_for_jsonl() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-observability");
+
+        let files = discover_observability_files(&root).expect("discover fixtures");
+
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert!(names.contains(&"session.jsonl".to_string()));
+    }
+
+    #[test]
+    fn discover_session_files_missing_root_yields_empty_not_an_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-session/missing");
+
+        let files = discover_session_files(&root).expect("missing root is not a fatal error");
+        assert!(files.is_empty());
     }
 }

@@ -7,6 +7,10 @@
 //! shared lib. See [`event`] for the normalized event shape.
 
 pub mod event;
+pub mod gaps;
+pub mod recap;
 pub mod sources;
 
 pub use event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+pub use gaps::{GapCode, GapLevel, GapNote};
+pub use recap::{CommitHighlight, Recap, RecapError, RecapRoots, RepoTally, SourceTally};

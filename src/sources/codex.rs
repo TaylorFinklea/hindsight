@@ -29,7 +29,9 @@
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// A parser gap discovered while reading a Codex rollout transcript.
@@ -431,6 +433,34 @@ pub fn parse_str(path: &str, contents: &str) -> CodexParseResult {
     RolloutParser::new(path, contents).parse()
 }
 
+/// Discover Codex rollout JSONL files below a sessions root (recursive).
+///
+/// Codex lays rollouts out as `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`; a
+/// recursive walk for `.jsonl` files matches that nesting without hard-coding
+/// the year/month/day structure. Files are returned sorted for stable ordering.
+pub fn discover_rollout_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    visit_jsonl(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn visit_jsonl(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.is_file() {
+        if path.extension().and_then(OsStr::to_str) == Some("jsonl") {
+            files.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        visit_jsonl(&entry?.path(), files)?;
+    }
+    Ok(())
+}
+
 /// Derive the `thread_source:"subagent"` marker (per the shared ingestion event
 /// model's `session_meta.payload.thread_source` field) into a distinct,
 /// non-dropped `parent_ref` tag. Enriched with `source.subagent.other` when
@@ -798,5 +828,30 @@ mod tests {
         assert!(result.events.is_empty());
         assert_eq!(result.gaps.len(), 1);
         assert!(result.gaps[0].reason.contains("no session_meta seen"));
+    }
+
+    #[test]
+    fn discover_rollout_files_walks_the_fixtures_root_for_jsonl() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex");
+
+        let files = discover_rollout_files(&root).expect("discover fixtures");
+
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert!(names.contains(&"session.jsonl".to_string()));
+        assert!(names.contains(&"subagent-guardian.jsonl".to_string()));
+        // Non-transcript sidecars are excluded.
+        assert!(!names.contains(&"commit-message.txt".to_string()));
+    }
+
+    #[test]
+    fn discover_rollout_files_missing_root_yields_empty_not_an_error() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex/does-not-exist");
+
+        let files = discover_rollout_files(&root).expect("missing root is not a fatal error");
+        assert!(files.is_empty());
     }
 }
