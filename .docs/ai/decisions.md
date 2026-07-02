@@ -35,3 +35,32 @@ A bin-only crate would force a copy-paste fork the day provenance starts, which 
 spec explicitly forbids ("do not fork parsers"). Paying the lib/bin split cost now — while the
 module boundary is still being drawn for the first time — is cheaper than retrofitting it
 later against a bin that's accumulated hidden `pub(crate)` coupling.
+
+## [2026-07-02] Module layout: pi.rs + guardian.rs supersede the spec's pi_session.rs/pi_observability.rs
+
+**Context**: The spec's Architecture section names sources/pi_session.rs +
+sources/pi_observability.rs, with guardian_decision handling inside the latter. M0
+committed a single sources/pi.rs plus a separate sources/guardian.rs and the deviation was
+never recorded. A limit-killed worker's stash holds an orphan pi_session.rs (757 lines)
+written to the old naming.
+
+**Decision**: The committed layout is authoritative: pi.rs owns pi session + observability
+telemetry; guardian.rs owns guardian_decision. The spec's filenames are superseded.
+Workers resuming hindsight-m2-pi-parser fold stashed logic into pi.rs (keeping the stashed
+fixtures); nobody creates pi_session.rs/pi_observability.rs.
+
+**Rationale**: The layout is load-bearing (mod.rs + a green 59-test suite); renaming buys
+nothing. Recording the deviation kills the orphan-file trap that already bit one worker.
+
+## [2026-07-02] M5 (harness-deck + beads sources) adopted as post-recap completeness scope
+
+**Context**: hindsight-m5-hd-beads-sources was filed from the suite-level gap analysis
+(authority: guildhall decisions.md 2026-07-02 "Ingestion source coverage"), but this
+repo's spec/roadmap were silent — the backlog and the durable docs had diverged.
+
+**Decision**: M5 joins hindsight's plan as completeness scope strictly after M3 recap
+ships (bd dep added: m5 blocked on m3). The spec's "Sources in MVP" table stands unchanged
+for M0–M4.
+
+**Rationale**: The suite ADR is the scope-reopening record; repo docs must not diverge
+from the backlog. Priority stays below recap per that ADR.

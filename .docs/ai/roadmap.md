@@ -42,6 +42,11 @@ without forking them.
 ### M4: guardian/agy + hardening
 - [ ] `sources/agy.rs` (lifecycle+quota) + guardian_decision full schema + fixture secrets-audit + gated live-fs integration test
 
+### M5: harness-deck + beads sources (post-recap completeness)
+- [ ] `sources/harness_deck.rs` + `sources/beads.rs` — blocked on M3 per bd dep; scope authority is
+  the suite-level ADR (`~/git/guildhall/.docs/ai/decisions.md` 2026-07-02 "Ingestion source
+  coverage"), see `decisions.md` 2026-07-02 pointer entry
+
 ## Backlog
 
 Seeded in beads (`bd`), not here — see `bd ready` / `.beads/`. Each bead's description names

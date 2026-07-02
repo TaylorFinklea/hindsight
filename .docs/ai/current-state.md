@@ -6,33 +6,21 @@
 
 `main`
 
-## Last Session Summary
-
-**Date**: 2026-07-01
-
-- Wrote `.docs/ai/phases/hindsight-v1-spec.md` (v1 spec: recap over claude-code/pi/codex/agy
-  transcript substrate → harness-deck report + gaps ledger)
-- Recorded lib+bin crate-shape ADR in `decisions.md`
-- Seeded beads backlog (see `bd ready`); no code written yet
-
 ## Plan
 
-- [ ] hindsight-m0-bootstrap
-- [ ] hindsight-m1-claude-code-parser
-- [ ] hindsight-m2-codex-parser
-- [ ] hindsight-m2-pi-parser
+- [x] hindsight-m0-bootstrap
+- [x] hindsight-m1-claude-code-parser
+- [x] hindsight-m2-codex-parser
+- [ ] hindsight-m2-pi-parser — ready; stash-landmine, see bead comment + decisions.md 2026-07-02
 - [ ] hindsight-m3-recap-report
 - [ ] hindsight-m4-guardian-agy
 - [ ] hindsight-m4-fixtures-hardening
-
-## Build Status
-
-- No code yet — spec + backlog only.
+- [ ] hindsight-m5-hd-beads-sources — bd-blocked on m3; suite-ADR scope, see decisions.md 2026-07-02
 
 ## Blockers
 
-- None.
+- m5 bd-blocked on m3 (by design). No other blockers.
 
 ## Open questions
 
-- None — spec is decision-complete for M0-M4; `hindsight why` (v2) intentionally undesigned.
+- None — spec decision-complete for M0-M4; M5 scope pointer recorded; `hindsight why` (v2) undesigned.
