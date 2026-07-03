@@ -1,0 +1,3 @@
+I0701 18:58:52.901814 30698 server.go:224] Creating CLI server backend: printMode=true workspaceDirs=[/Users/tfinklea/git/hindsight-fixture]
+I0701 18:58:53.001000 30698 model_config_manager.go:157] Propagating selected model override to backend: label="Gemini 3.5 Flash (Medium)"
+I0701 18:58:53.101000 30698 noisy_file.go:10] Redacted non-lifecycle glog detail that must not become an event

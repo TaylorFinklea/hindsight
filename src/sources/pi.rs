@@ -2,8 +2,8 @@
 //!
 //! Per `decisions.md` (2026-07-02 "Module layout: pi.rs + guardian.rs supersede
 //! the spec's pi_session.rs/pi_observability.rs"), this single module owns both
-//! pi-session and pi-observability parsing; `guardian.rs` owns the full
-//! `guardian_decision` schema (M4). The two halves below are kept as separate
+//! pi-session and pi-observability parsing; `guardian.rs` owns and is delegated
+//! the full `guardian_decision` schema. The two halves below are kept as separate
 //! parsers/result types (mirroring the per-source `XGap`/`XParseResult`
 //! convention used by `codex.rs`/`claude_code.rs`), sharing only the small
 //! shell/heredoc/truncate helpers at the bottom of the file.
@@ -65,13 +65,11 @@
 //! `codex.rs`'s `token_count.rate_limits` handling exactly (absent/empty
 //! headers is not a gap).
 //!
-//! `guardian_decision` records get a **minimal pass-through** only — `ts`,
-//! `sessionId`, and the literal `event` string land on the emitted
+//! `guardian_decision` records are delegated to `guardian.rs`, which emits the
+//! full schema (`mode`, `category`, `decision`, `outcome`, `target`) on the
 //! [`crate::event::EventKind::Decision`]/[`crate::event::Source::Guardian`]
-//! event; guardian-specific fields (`category`, `toolName`, `target`, `mode`,
-//! `decision`, `outcome`) are deliberately NOT parsed here — that is M4's
-//! `guardian.rs` job (full schema + the 200-char target truncation
-//! invariant). This module's only job is to not choke on them.
+//! event and truncates `target` to the 200-char cap at parse time. This module
+//! supplies the surrounding pi-observability context (`cwd`/model/provider).
 //!
 //! ## `sessionFile` join
 //!
@@ -81,6 +79,7 @@
 //! missing `sessionFile` yields a gap, never a fatal error.
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+use crate::sources::guardian::{self, GuardianContext};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
@@ -733,24 +732,18 @@ impl<'a> ObservabilityParser<'a> {
         }
     }
 
-    /// Minimal `guardian_decision` pass-through per M2b scope: only `ts`,
-    /// `sessionId`, and the literal `event` string land on the emitted event.
-    /// Guardian-specific fields (`category`, `toolName`, `target`, `mode`,
-    /// `decision`, `outcome`) are intentionally NOT parsed — that is M4's
-    /// `guardian.rs` job (full schema + 200-char target truncation).
+    /// Delegate `guardian_decision` to `guardian.rs` so the full schema and
+    /// target truncation invariant have one implementation.
     fn handle_guardian_decision(&mut self, record: &Value, line_number: u64) {
-        if let Some(event) = self.build_event(
-            record,
-            line_number,
-            EventKind::Decision,
-            Tool {
-                name: "guardian_decision".to_string(),
-                input_summary: String::new(),
-            },
-            Usage::default(),
-            Source::Guardian,
-        ) {
-            self.events.push(event);
+        let context = GuardianContext {
+            cwd: self.cwd.as_deref(),
+            model: self.current_model.as_deref(),
+            provider: self.current_provider.as_deref(),
+        };
+        match guardian::event_from_record(self.path, record, line_number, context) {
+            Ok(Some(event)) => self.events.push(event),
+            Ok(None) => {}
+            Err(gap) => self.gap(line_number, gap.reason),
         }
     }
 
@@ -1314,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_observability_guardian_decision_pass_through_is_minimal_and_does_not_panic() {
+    fn parse_observability_guardian_decision_carries_full_schema() {
         let result = parse_observability_fixture();
 
         let decisions: Vec<_> = result
@@ -1323,19 +1316,42 @@ mod tests {
             .filter(|e| e.kind == EventKind::Decision)
             .collect();
         assert_eq!(decisions.len(), 2, "fixture carries two guardian_decision records");
-        for decision in decisions {
-            assert_eq!(decision.source, Source::Guardian);
-            assert_eq!(decision.session_id, "session-fixture-pi");
-            assert!(!decision.ts.is_empty());
-            assert_eq!(
-                decision.tool.name, "guardian_decision",
-                "only the literal event string is carried, not the full guardian schema"
-            );
-            assert_eq!(
-                decision.tool.input_summary, "",
-                "guardian-specific fields (category/target/mode/decision/outcome) are M4 scope"
-            );
-        }
+        let bash_decision = decisions
+            .iter()
+            .find(|event| event.tool.name == "bash")
+            .expect("bash guardian decision");
+        assert_eq!(bash_decision.source, Source::Guardian);
+        assert_eq!(bash_decision.session_id, "session-fixture-pi");
+        assert_eq!(bash_decision.parent_ref, "chatcmpl-tool-fixture-0001");
+        let summary: serde_json::Value = serde_json::from_str(&bash_decision.tool.input_summary)
+            .expect("guardian summary is JSON");
+        assert_eq!(summary["mode"], "HEADLESS_UNARMED");
+        assert_eq!(summary["category"], "bash-safe");
+        assert_eq!(summary["decision"], "auto");
+        assert_eq!(summary["outcome"], "auto");
+        assert_eq!(summary["target"], "git status --short");
+    }
+
+    #[test]
+    fn parse_observability_guardian_decision_truncates_long_target() {
+        let contents =
+            include_str!("../../tests/fixtures/pi-observability/guardian/long-target.jsonl");
+
+        let result = parse_observability_str(
+            "tests/fixtures/pi-observability/guardian/long-target.jsonl",
+            contents,
+        );
+
+        let decision = result
+            .events
+            .iter()
+            .find(|event| event.kind == EventKind::Decision)
+            .expect("guardian decision event");
+        let summary: serde_json::Value = serde_json::from_str(&decision.tool.input_summary)
+            .expect("guardian summary is JSON");
+        let target = summary["target"].as_str().expect("target string");
+        assert_eq!(target.chars().count(), 200);
+        assert!(target.ends_with('…'));
     }
 
     #[test]
