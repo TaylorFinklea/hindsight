@@ -272,7 +272,7 @@ fn build_metrics_block(recap: &Recap) -> Block {
     let mut metrics: Vec<Metric> = recap
         .per_source
         .iter()
-        .map(|t| source_metric(t))
+        .map(source_metric)
         .collect();
     metrics.push(Metric {
         label: "total".to_string(),
@@ -291,7 +291,7 @@ fn build_metrics_block(recap: &Recap) -> Block {
             pct: if total == 0 {
                 0.0
             } else {
-                (t.events as f64 / total as f64) * 100.0
+                (usize_to_f64(t.events) / usize_to_f64(total)) * 100.0
             },
             color: Some(bar_color(t.source).to_string()),
         })
@@ -375,7 +375,7 @@ fn build_gaps_card_grid(recap: &Recap) -> Block {
     let cards: Vec<Card> = recap
         .gaps
         .iter()
-        .map(|g| gap_card(g))
+        .map(gap_card)
         .collect();
     Block::CardGrid(CardGridBlock {
         title: Some("coverage gaps".to_string()),
@@ -403,16 +403,17 @@ fn gap_card(g: &GapNote) -> Card {
     }
 }
 
+fn usize_to_f64(value: usize) -> f64 {
+    u32::try_from(value).map_or(f64::from(u32::MAX), f64::from)
+}
+
 fn bar_color(source: Source) -> &'static str {
     match source {
-        Source::ClaudeCode => "cyan",
-        Source::Codex => "magenta",
-        Source::PiSession => "yellow",
+        Source::ClaudeCode | Source::Agy => "cyan",
+        Source::Codex | Source::HarnessDeck => "magenta",
+        Source::PiSession | Source::Beads => "yellow",
         Source::PiObservability => "green",
         Source::Guardian => "red",
-        Source::Agy => "cyan",
-        Source::HarnessDeck => "magenta",
-        Source::Beads => "yellow",
     }
 }
 
@@ -432,27 +433,20 @@ fn plural_s(n: usize) -> &'static str {
 #[must_use]
 pub fn run_id(now: SystemTime) -> String {
     let (y, mo, d, h, mi, s) = utc_components(now);
-    format!(
-        "recap-{:04}{:02}{:02}-{:02}{:02}{:02}",
-        y, mo, d, h, mi, s
-    )
+    format!("recap-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (RFC3339 UTC) from a [`SystemTime`].
 #[must_use]
 pub fn created(now: SystemTime) -> String {
     let (y, mo, d, h, mi, s) = utc_components(now);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        y, mo, d, h, mi, s
-    )
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
 fn utc_components(now: SystemTime) -> (i64, u32, u32, u64, u64, u64) {
     let secs = now
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400) as u64;
     let (y, mo, d) = civil_from_days(days);
@@ -470,7 +464,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+    let month = u32::try_from(m).unwrap_or_default();
+    let day = u32::try_from(d).unwrap_or_default();
+    (if m <= 2 { y + 1 } else { y }, month, day)
 }
 
 // ---------------------------------------------------------------------------
@@ -512,7 +508,7 @@ pub fn publish(recap: &Recap, now: SystemTime) -> io::Result<PathBuf> {
 }
 
 fn io_error(e: serde_json::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e.to_string())
+    io::Error::other(e)
 }
 
 impl fmt::Display for Manifest {

@@ -1,0 +1,20 @@
+{
+  "schema": "harness-deck/report@1",
+  "id": "run-20260701",
+  "project": "hindsight-fixture",
+  "harness": "pi",
+  "agent": "glm-5.2",
+  "title": "Fixture parser report",
+  "kind": "audit",
+  "status": "draft",
+  "created": "2026-07-01T12:00:00Z",
+  "live": {
+    "updated": "2026-07-01T12:05:00Z",
+    "step": "running cargo test",
+    "tokens": 12345,
+    "cost_usd": "0.1234"
+  },
+  "blocks": [
+    {"type": "prose", "markdown": "Sanitized fixture."}
+  ]
+}

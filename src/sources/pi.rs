@@ -1,7 +1,7 @@
 //! pi session + observability JSONL parsers — `~/.pi/agent/{sessions,logs}/**` (M2b).
 //!
 //! Per `decisions.md` (2026-07-02 "Module layout: pi.rs + guardian.rs supersede
-//! the spec's pi_session.rs/pi_observability.rs"), this single module owns both
+//! the spec's `pi_session.rs/pi_observability.rs`"), this single module owns both
 //! pi-session and pi-observability parsing; `guardian.rs` owns and is delegated
 //! the full `guardian_decision` schema. The two halves below are kept as separate
 //! parsers/result types (mirroring the per-source `XGap`/`XParseResult`
@@ -168,7 +168,6 @@ impl<'a> SessionParser<'a> {
             match record_type {
                 "session" => self.handle_session(&record, line_number),
                 "model_change" => self.handle_model_change(&record),
-                "thinking_level_change" => {}
                 "message" => self.handle_message(&record, line_number),
                 _ => {}
             }
@@ -568,7 +567,6 @@ impl<'a> ObservabilityParser<'a> {
 
             match event_type {
                 "session_start" => self.handle_session_start(&record, line_number),
-                "provider_request" => {}
                 "provider_response" => self.handle_provider_response(&record, line_number),
                 "tool_call" => self.handle_tool_call(&record, line_number),
                 "tool_result" => self.handle_tool_result(&record, line_number),

@@ -157,9 +157,10 @@ impl<'a> AgyParser<'a> {
     }
 
     fn handle_resource_exhausted(&mut self, line: &str, line_number: u64, ts: &str) {
-        let input_summary = quota_reset_duration(line)
-            .map(|duration| format!("Resets in {duration}"))
-            .unwrap_or_else(|| "RESOURCE_EXHAUSTED".to_string());
+        let input_summary = quota_reset_duration(line).map_or_else(
+            || "RESOURCE_EXHAUSTED".to_string(),
+            |duration| format!("Resets in {duration}"),
+        );
         let event = self.build_event(
             ts,
             line_number,

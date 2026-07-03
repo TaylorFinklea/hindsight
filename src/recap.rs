@@ -4,7 +4,7 @@
 //! Split into a pure core ([`recap`]) and an IO shell ([`run`]):
 //! - [`recap`] takes already-parsed events + dynamic gaps + a cutoff and
 //!   produces a [`Recap`] (filter, tally per-source/per-repo, collect
-//!   commit_evidence highlights, prepend the fixed six-item ledger + the
+//!   `commit_evidence` highlights, prepend the fixed six-item ledger + the
 //!   agy/guardian-not-wired scope gap). Unit-testable with no filesystem.
 //! - [`run`] is the IO shell: given [`RecapRoots`] + a `--since` value + now,
 //!   discovers + reads + parses each wired source (claude-code, codex,
@@ -527,9 +527,7 @@ fn parse_fixed_digits(s: &str, width: usize) -> Option<i64> {
 fn split_time_zone(rest: &str) -> (&str, &str) {
     // Zone starts at 'Z', 'z', '+', or '-' (but only when preceded by the
     // seconds field; a leading '-' here would be malformed time anyway).
-    let zone_start = rest
-        .find(|c: char| c == 'Z' || c == 'z' || c == '+' || c == '-')
-        .unwrap_or(rest.len());
+    let zone_start = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
     let (time, zone) = rest.split_at(zone_start);
     (time, zone)
 }
@@ -575,8 +573,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 fn system_time_to_epoch(now: SystemTime) -> i64 {
     now.duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -594,8 +591,7 @@ fn repo_label(cwd: &str) -> String {
     Path::new(cwd)
         .file_name()
         .and_then(|n| n.to_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| "<unknown>".to_string())
+        .map_or_else(|| "<unknown>".to_string(), str::to_string)
 }
 
 fn source_order(source: Source) -> u8 {
@@ -833,7 +829,7 @@ mod tests {
 
         let orders: Vec<u8> = r.per_source.iter().map(|t| source_order(t.source)).collect();
         let mut sorted = orders.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         assert_eq!(orders, sorted, "per_source must be in stable source order");
     }
 
@@ -997,7 +993,7 @@ mod tests {
     // Suppress unused-import noise for the fixture helper's event builders.
     #[test]
     fn _event_builders_are_used() {
-        let _e = Event {
+        let event = Event {
             ts: "t".to_string(),
             source: Source::Agy,
             kind: EventKind::Message,
@@ -1024,6 +1020,6 @@ mod tests {
                 line: 1,
             },
         };
-        assert_eq!(_e.source, Source::Agy);
+        assert_eq!(event.source, Source::Agy);
     }
 }
