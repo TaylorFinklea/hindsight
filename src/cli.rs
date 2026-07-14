@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use crate::config::{self, Since};
-use hindsight::event::{Event, Source};
+use hindsight::event::{Event, EventKind, Source};
 use hindsight::gaps::GapCode;
 use hindsight::recap::RecapRoots;
 
@@ -27,7 +27,7 @@ Subcommands:
 Options:
   --since <value>                 Required by recap and events. RFC3339 timestamp or relative duration (<N>h|<N>d|<N>m).
   --source <name>                 events only. Filter to one source: claude-code|codex|pi-session|pi-observability|guardian|agy|harness-deck|beads.
-  --unsafe-include-tool-input     events only. Include tool.input_summary verbatim (may contain shell commands or other secrets). Prints a warning to stderr.
+  --unsafe-include-tool-input     events only. Include tool.input_summary verbatim for every event kind. Without this flag, input_summary is still redacted-by-risk: commit_evidence keeps its commit message (already public in `git log`; zero incremental disclosure), but every other kind (raw shell commands, prompts, file content) is cleared because it may hold a secret. Prints a warning to stderr.
   --version                       Print the hindsight version.
   --help                          Print this message.";
 
@@ -277,14 +277,35 @@ fn filter_source(events: Vec<Event>, source: Source) -> Vec<Event> {
     events.into_iter().filter(|e| e.source == source).collect()
 }
 
-/// Default-deny secret egress: clear `tool.input_summary` on every event
-/// (`tool.name` is left intact). `input_summary` for a `Bash` tool call is
-/// the shell command itself (see `claude_code::summarize_tool_input`), so
-/// leaving it populated by default risks streaming credentials into
-/// whatever consumes this JSONL. `--unsafe-include-tool-input` opts back in.
+/// Redact `tool.input_summary` **by risk, not blanket** (`tool.name` is
+/// always left intact). The rule: emit what's already public, withhold what
+/// isn't.
+///
+/// - [`EventKind::CommitEvidence`] is exempt — its `input_summary` IS the
+///   commit message (see `claude_code::push_tool_call`'s
+///   `extract_commit_message`, and the equivalent in `codex`/`pi`), which is
+///   already visible to anyone who can read this repo via `git log`.
+///   Emitting it is zero incremental disclosure, and it's load-bearing: the
+///   `provenance` tool's message-based correlation strategy reads this exact
+///   field (`NormalizedEvent::as_commit_evidence` in
+///   `provenance/src/ingestion.rs`) to match commits to the model that
+///   authored them. Blanket-clearing it silently disables that strategy.
+/// - Every other kind's `input_summary` is *not* public: for a tool call
+///   it's a raw shell command (see `claude_code::summarize_tool_input`,
+///   which pulls `input["command"]`), for others a prompt or file-content
+///   preview. Shell commands in this fleet can carry credentials (e.g.
+///   `security find-generic-password -w`), so those stay redacted.
+///
+/// If a future `EventKind` is added, default it to the redacted side of
+/// this match — only exempt a kind here after confirming its
+/// `input_summary` is already public elsewhere (like git history).
+/// `--unsafe-include-tool-input` bypasses this function entirely (see
+/// `run_events`) and still warns on stderr.
 fn redact_tool_input(events: &mut [Event]) {
     for event in events {
-        event.tool.input_summary.clear();
+        if event.kind != EventKind::CommitEvidence {
+            event.tool.input_summary.clear();
+        }
     }
 }
 
@@ -420,6 +441,42 @@ mod tests {
         assert_eq!(events[0].tool.input_summary, "");
     }
 
+    /// The load-bearing case: `commit_evidence`'s `input_summary` is a
+    /// commit message (already public via `git log`) and must survive
+    /// redaction — provenance's message-based correlation strategy reads
+    /// this field verbatim. Every other kind (a `tool_call` here, standing
+    /// in for the raw-shell-command case) must still be cleared. Pins both
+    /// halves of the kind-scoped rule in one test so a regression toward
+    /// blanket redaction (or toward exempting everything) fails loudly.
+    #[test]
+    fn redact_tool_input_preserves_commit_evidence_message_but_still_clears_tool_call() {
+        let mut commit_event = sample_event(Source::ClaudeCode, "t", "hindsight: fix redaction");
+        commit_event.kind = EventKind::CommitEvidence;
+        commit_event.tool.name = "git commit".to_string();
+
+        let mut events = vec![
+            commit_event,
+            sample_event(
+                Source::ClaudeCode,
+                "t",
+                "security find-generic-password -s OPENAI_API_KEY -w",
+            ),
+        ];
+
+        redact_tool_input(&mut events);
+
+        assert_eq!(
+            events[0].tool.input_summary, "hindsight: fix redaction",
+            "commit_evidence must keep its commit message"
+        );
+        assert_eq!(events[0].tool.name, "git commit");
+        assert_eq!(events[1].kind, EventKind::ToolCall);
+        assert_eq!(
+            events[1].tool.input_summary, "",
+            "a non-commit_evidence kind (tool_call) must still be redacted"
+        );
+    }
+
     // -- filter_since / filter_source ------------------------------------------
 
     #[test]
@@ -541,12 +598,22 @@ mod tests {
     }
 
     #[test]
-    fn events_pipeline_redaction_leaves_no_tool_input_on_the_wire() {
+    fn events_pipeline_redaction_preserves_commit_messages_and_clears_everything_else() {
         let (events, _gaps) = recap::collect_events(&fixture_roots());
         let mut events = filter_since(events, 0);
         assert!(
-            events.iter().any(|e| !e.tool.input_summary.is_empty()),
-            "fixtures must carry at least one non-empty input_summary pre-redaction"
+            events
+                .iter()
+                .any(|e| e.kind != EventKind::CommitEvidence && !e.tool.input_summary.is_empty()),
+            "fixtures must carry at least one non-commit_evidence event with a non-empty \
+             input_summary pre-redaction"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == EventKind::CommitEvidence && !e.tool.input_summary.is_empty()),
+            "fixtures must carry at least one commit_evidence event with a real commit message \
+             pre-redaction"
         );
 
         redact_tool_input(&mut events);
@@ -555,12 +622,23 @@ mod tests {
         let outcome = write_events(&events, &mut buf);
         assert_eq!(outcome, EventsWriteOutcome::Done);
         let text = String::from_utf8(buf).expect("utf8 output");
+        let mut saw_commit_message = false;
         for line in text.lines() {
             let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-            assert_eq!(
-                v["tool"]["input_summary"], "",
-                "input_summary must be redacted by default on every emitted line"
-            );
+            if v["kind"] == "commit_evidence" {
+                if !v["tool"]["input_summary"].as_str().unwrap_or_default().is_empty() {
+                    saw_commit_message = true;
+                }
+            } else {
+                assert_eq!(
+                    v["tool"]["input_summary"], "",
+                    "non-commit_evidence input_summary must still be redacted: {line}"
+                );
+            }
         }
+        assert!(
+            saw_commit_message,
+            "at least one commit_evidence line must retain its message after redaction"
+        );
     }
 }
