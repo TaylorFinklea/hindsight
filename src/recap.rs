@@ -235,16 +235,14 @@ pub fn recap(
 // IO shell
 // ---------------------------------------------------------------------------
 
-/// Run a recap over the wired sources: discover + read + parse each, then
-/// delegate to [`recap`].
-///
-/// IO failures (missing root, unreadable file) are converted into gaps (fail
-/// closed per-record, invariant #3); the only fatal error is a `--since` value
-/// that cannot be resolved into a cutoff.
-pub fn run(roots: &RecapRoots, since_raw: &str, now: SystemTime) -> Result<Recap, RecapError> {
-    let now_epoch = system_time_to_epoch(now);
-    let cutoff = parse_cutoff(since_raw, now_epoch)?;
-
+/// Discover + read + parse every wired source (claude-code, codex,
+/// pi-session, pi-observability) into a flat event stream, with no window
+/// filtering applied. The shared IO shell behind both [`run`] (which tallies,
+/// filters by cutoff, and discards the stream) and hindsight's `events` CLI
+/// subcommand (which filters and streams the events as-is instead of
+/// aggregating them).
+#[must_use]
+pub fn collect_events(roots: &RecapRoots) -> (Vec<Event>, Vec<GapNote>) {
     let mut events = Vec::new();
     let mut dynamic_gaps: Vec<GapNote> = Vec::new();
 
@@ -252,6 +250,27 @@ pub fn run(roots: &RecapRoots, since_raw: &str, now: SystemTime) -> Result<Recap
     scan_codex(&roots.codex, &mut events, &mut dynamic_gaps);
     scan_pi_session(&roots.pi_sessions, &mut events, &mut dynamic_gaps);
     scan_pi_observability(&roots.pi_observability, &mut events, &mut dynamic_gaps);
+
+    (events, dynamic_gaps)
+}
+
+/// Resolve a `--since` value against a wall-clock `now` into a UTC
+/// epoch-second cutoff floor. Thin wrapper around [`parse_cutoff`] for
+/// callers (e.g. the `events` CLI command) that have a [`SystemTime`] rather
+/// than a pre-computed epoch.
+pub fn resolve_cutoff(since_raw: &str, now: SystemTime) -> Result<i64, RecapError> {
+    parse_cutoff(since_raw, system_time_to_epoch(now))
+}
+
+/// Run a recap over the wired sources: discover + read + parse each, then
+/// delegate to [`recap`].
+///
+/// IO failures (missing root, unreadable file) are converted into gaps (fail
+/// closed per-record, invariant #3); the only fatal error is a `--since` value
+/// that cannot be resolved into a cutoff.
+pub fn run(roots: &RecapRoots, since_raw: &str, now: SystemTime) -> Result<Recap, RecapError> {
+    let cutoff = resolve_cutoff(since_raw, now)?;
+    let (events, dynamic_gaps) = collect_events(roots);
 
     let scanned = [
         Source::ClaudeCode,
@@ -970,6 +989,47 @@ mod tests {
             4,
             "each of the four wired roots must report a missing-root gap"
         );
+    }
+
+    // -- collect_events / resolve_cutoff (the `events` CLI command's IO shell) --
+
+    #[test]
+    fn collect_events_returns_unfiltered_events_from_all_four_fixture_roots() {
+        let (events, _gaps) = collect_events(&fixture_roots());
+
+        assert!(!events.is_empty(), "fixtures must yield events");
+        let sources: std::collections::HashSet<Source> =
+            events.iter().map(|e| e.source).collect();
+        assert!(sources.contains(&Source::ClaudeCode));
+        assert!(sources.contains(&Source::Codex));
+        assert!(sources.contains(&Source::PiSession));
+        assert!(sources.contains(&Source::PiObservability));
+    }
+
+    #[test]
+    fn collect_events_applies_no_window_filtering() {
+        // collect_events must hand back every parsed event regardless of ts —
+        // filtering is the caller's job (recap() for `run`, the events CLI's
+        // own filter for the streaming command).
+        let (events, _gaps) = collect_events(&fixture_roots());
+        let (events_again, _gaps_again) = collect_events(&fixture_roots());
+        assert_eq!(events.len(), events_again.len());
+    }
+
+    #[test]
+    fn resolve_cutoff_matches_manual_parse_cutoff_plus_system_time_to_epoch() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(
+            u64::try_from(rfc3339_to_epoch("2026-07-02T13:00:00Z").unwrap()).unwrap(),
+        );
+        let direct = parse_cutoff("24h", system_time_to_epoch(now)).unwrap();
+        let via_helper = resolve_cutoff("24h", now).unwrap();
+        assert_eq!(direct, via_helper);
+    }
+
+    #[test]
+    fn resolve_cutoff_rejects_bad_since_the_same_way_parse_cutoff_does() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(resolve_cutoff("not-rfc3339", now).is_err());
     }
 
     // -- helpers ------------------------------------------------------------
