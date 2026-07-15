@@ -115,10 +115,13 @@ impl Since {
 ///   `PI_OBSERVABILITY_DIR` first, then `HINDSIGHT_PI_OBSERVABILITY_HOME`)
 /// - `codex` → `~/.codex/sessions`
 /// - `agy` → `~/.gemini/antigravity-cli/log`
+/// - `harness_deck` → `~/.harness/reports`
+/// - `beads` → `~/git`
 ///
 /// Per-source env var overrides (`HINDSIGHT_CLAUDE_HOME`, `HINDSIGHT_PI_SESSIONS_HOME`,
-/// `HINDSIGHT_CODEX_HOME`, `HINDSIGHT_GEMINI_HOME`) take precedence over the
-/// defaults; override values are also tilde-expanded.
+/// `HINDSIGHT_CODEX_HOME`, `HINDSIGHT_GEMINI_HOME`,
+/// `HINDSIGHT_HARNESS_DECK_HOME`, `HINDSIGHT_BEADS_HOME`) take precedence
+/// over the defaults; override values are also tilde-expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRoots {
     /// Root directory containing Claude Code session JSONL files.
@@ -131,6 +134,10 @@ pub struct SourceRoots {
     pub codex: PathBuf,
     /// Root directory containing agy glog files.
     pub agy: PathBuf,
+    /// Root directory containing harness-deck reports.
+    pub harness_deck: PathBuf,
+    /// Root directory containing repositories with Beads interaction logs.
+    pub beads: PathBuf,
 }
 
 impl SourceRoots {
@@ -154,6 +161,8 @@ impl SourceRoots {
             pi_observability: pi_observability_root(home, env),
             codex: default_root(home, ".codex/sessions"),
             agy: default_root(home, ".gemini/antigravity-cli/log"),
+            harness_deck: default_root(home, ".harness/reports"),
+            beads: default_root(home, "git"),
         };
         if let Some(p) = env.claude_home.as_deref() {
             roots.claude_code = expand_tilde_path(p, home);
@@ -166,6 +175,12 @@ impl SourceRoots {
         }
         if let Some(p) = env.gemini_home.as_deref() {
             roots.agy = expand_tilde_path(p, home);
+        }
+        if let Some(p) = env.harness_deck_home.as_deref() {
+            roots.harness_deck = expand_tilde_path(p, home);
+        }
+        if let Some(p) = env.beads_home.as_deref() {
+            roots.beads = expand_tilde_path(p, home);
         }
         Ok(roots)
     }
@@ -197,6 +212,10 @@ pub struct EnvOverrides {
     pub codex_home: Option<PathBuf>,
     /// Value of `HINDSIGHT_GEMINI_HOME` (override for `agy` root).
     pub gemini_home: Option<PathBuf>,
+    /// Value of `HINDSIGHT_HARNESS_DECK_HOME` (override for reports root).
+    pub harness_deck_home: Option<PathBuf>,
+    /// Value of `HINDSIGHT_BEADS_HOME` (override for repository scan root).
+    pub beads_home: Option<PathBuf>,
 }
 
 impl EnvOverrides {
@@ -211,6 +230,8 @@ impl EnvOverrides {
             pi_observability_home: read_path("HINDSIGHT_PI_OBSERVABILITY_HOME"),
             codex_home: read_path("HINDSIGHT_CODEX_HOME"),
             gemini_home: read_path("HINDSIGHT_GEMINI_HOME"),
+            harness_deck_home: read_path("HINDSIGHT_HARNESS_DECK_HOME"),
+            beads_home: read_path("HINDSIGHT_BEADS_HOME"),
         }
     }
 }
@@ -397,7 +418,15 @@ mod tests {
         assert_eq!(roots.pi_sessions, PathBuf::from("/Users/test/.pi/agent/sessions"));
         assert_eq!(roots.pi_observability, PathBuf::from("/Users/test/.pi/agent/logs"));
         assert_eq!(roots.codex, PathBuf::from("/Users/test/.codex/sessions"));
-        assert_eq!(roots.agy, PathBuf::from("/Users/test/.gemini/antigravity-cli/log"));
+        assert_eq!(
+            roots.agy,
+            PathBuf::from("/Users/test/.gemini/antigravity-cli/log")
+        );
+        assert_eq!(
+            roots.harness_deck,
+            PathBuf::from("/Users/test/.harness/reports")
+        );
+        assert_eq!(roots.beads, PathBuf::from("/Users/test/git"));
     }
 
     #[test]
@@ -432,6 +461,25 @@ mod tests {
         env.gemini_home = Some(PathBuf::from("/opt/gemini"));
         let roots = SourceRoots::resolve(&env).unwrap();
         assert_eq!(roots.agy, PathBuf::from("/opt/gemini"));
+    }
+
+    #[test]
+    fn source_roots_honors_harness_deck_home_override() {
+        let mut env = env_with("/Users/test");
+        env.harness_deck_home = Some(PathBuf::from("~/custom/reports"));
+        let roots = SourceRoots::resolve(&env).unwrap();
+        assert_eq!(
+            roots.harness_deck,
+            PathBuf::from("/Users/test/custom/reports")
+        );
+    }
+
+    #[test]
+    fn source_roots_honors_beads_home_override() {
+        let mut env = env_with("/Users/test");
+        env.beads_home = Some(PathBuf::from("/srv/repos"));
+        let roots = SourceRoots::resolve(&env).unwrap();
+        assert_eq!(roots.beads, PathBuf::from("/srv/repos"));
     }
 
     #[test]

@@ -2,7 +2,6 @@
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -146,41 +145,39 @@ pub fn parse_str(path: &str, contents: &str) -> BeadsParseResult {
     BeadsParser::new(path, contents).parse()
 }
 
-/// Discover `beads` `interactions.jsonl` files below a repository root.
+/// Discover `beads` `interactions.jsonl` files from a repository or workspace root.
 ///
-/// Files are returned sorted for stable ordering. Missing or non-directory
-/// roots yield an empty list, matching the other source discovery helpers.
+/// A repository root is identified by its `.beads` directory and contributes
+/// its own `interactions.jsonl` when present. Otherwise, direct child
+/// repositories of a workspace root contribute theirs. Discovery never
+/// descends inside a repository, so fixture and build trees cannot be mistaken
+/// for live audit sources. Files are returned sorted for stable ordering.
+/// Missing or non-directory roots yield an empty list, matching the other
+/// source discovery helpers.
 pub fn discover_interactions_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    visit_interactions_files(root, &mut files)?;
+    if !root.is_dir() {
+        return Ok(files);
+    }
+
+    let root_beads = root.join(".beads");
+    if root_beads.is_dir() {
+        let root_interactions = root_beads.join("interactions.jsonl");
+        return Ok(if root_interactions.is_file() {
+            vec![root_interactions]
+        } else {
+            Vec::new()
+        });
+    }
+
+    for entry in fs::read_dir(root)? {
+        let interactions = entry?.path().join(".beads/interactions.jsonl");
+        if interactions.is_file() {
+            files.push(interactions);
+        }
+    }
     files.sort();
     Ok(files)
-}
-
-fn visit_interactions_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    if path.is_file() {
-        if is_interactions_path(path) {
-            files.push(path.to_path_buf());
-        }
-        return Ok(());
-    }
-    if !path.is_dir() {
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(path)? {
-        visit_interactions_files(&entry?.path(), files)?;
-    }
-    Ok(())
-}
-
-fn is_interactions_path(path: &Path) -> bool {
-    path.file_name().and_then(OsStr::to_str) == Some("interactions.jsonl")
-        && path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            == Some(".beads")
 }
 
 fn field_change_summary(new_value: Option<&Value>, reason: &str) -> String {
@@ -207,6 +204,9 @@ mod tests {
     use crate::event::{EventKind, Source};
     use serde_json::Value;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     const INTERACTIONS_PATH: &str =
         "tests/fixtures/beads/hindsight-fixture/.beads/interactions.jsonl";
@@ -289,5 +289,46 @@ mod tests {
 
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with(".beads/interactions.jsonl"));
+    }
+
+    #[test]
+    fn discover_interactions_files_ignores_nested_fixture_beads_dirs() {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hindsight-beads-discovery-{}-{sequence}",
+            std::process::id()
+        ));
+        let direct = root.join("repo-a/.beads/interactions.jsonl");
+        let nested = root.join("repo-a/tests/fixtures/fake/.beads/interactions.jsonl");
+        std::fs::create_dir_all(direct.parent().expect("direct parent")).expect("direct dir");
+        std::fs::create_dir_all(nested.parent().expect("nested parent")).expect("nested dir");
+        std::fs::write(&direct, "").expect("direct interactions");
+        std::fs::write(&nested, "").expect("nested interactions");
+
+        let files = discover_interactions_files(&root).expect("discover workspace");
+
+        std::fs::remove_dir_all(&root).expect("remove fixture workspace");
+        assert_eq!(files, vec![direct]);
+    }
+
+    #[test]
+    fn discover_interactions_files_treats_empty_beads_repo_as_repo_not_workspace() {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hindsight-beads-empty-repo-{}-{sequence}",
+            std::process::id()
+        ));
+        let nested = root.join("child/.beads/interactions.jsonl");
+        std::fs::create_dir_all(root.join(".beads")).expect("root beads dir");
+        std::fs::create_dir_all(nested.parent().expect("nested parent")).expect("nested dir");
+        std::fs::write(&nested, "").expect("nested interactions");
+
+        let files = discover_interactions_files(&root).expect("discover empty repo root");
+
+        std::fs::remove_dir_all(&root).expect("remove fixture repo");
+        assert!(
+            files.is_empty(),
+            "repo root must not ingest child repositories"
+        );
     }
 }

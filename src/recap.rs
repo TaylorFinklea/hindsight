@@ -4,19 +4,17 @@
 //! Split into a pure core ([`recap`]) and an IO shell ([`run`]):
 //! - [`recap`] takes already-parsed events + dynamic gaps + a cutoff and
 //!   produces a [`Recap`] (filter, tally per-source/per-repo, collect
-//!   `commit_evidence` highlights, prepend the fixed six-item ledger + the
-//!   agy/guardian-not-wired scope gap). Unit-testable with no filesystem.
+//!   `commit_evidence` highlights, and prepend the fixed six-item ledger).
+//!   Unit-testable with no filesystem.
 //! - [`run`] is the IO shell: given [`RecapRoots`] + a `--since` value + now,
 //!   discovers + reads + parses each wired source (claude-code, codex,
-//!   pi-session, pi-observability), converts per-source gaps into
+//!   pi-session, pi-observability, agy, harness-deck, beads), converts per-source gaps into
 //!   [`crate::gaps::GapNote`]s, and calls [`recap`]. Exercised by the fixture
 //!   recap test (checked-in fixtures) and the gated live-path smoke test.
 //!
 //! Per invariant #9, files are read in full and only events with `ts >= since`
 //! appear in the recap's aggregated output/counts; per invariant #4 the six
-//! shared-ledger gaps + the not-wired scope gap appear in every recap. agy and
-//! the full guardian schema are M4 — their absence is the reported
-//! [`crate::gaps::sources_not_wired`] gap, never a silent hole.
+//! shared-ledger gaps appear in every recap.
 //!
 //! Timestamp comparison is std-only: [`rfc3339_to_epoch`] parses an RFC3339
 //! string to UTC epoch seconds via Howard Hinnant's `days_from_civil`
@@ -24,7 +22,7 @@
 
 use crate::event::{Event, EventKind, Source};
 use crate::gaps::{self, GapNote};
-use crate::sources::{claude_code, codex, pi};
+use crate::sources::{agy, beads, claude_code, codex, harness_deck, pi};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -61,7 +59,7 @@ impl std::error::Error for RecapError {}
 // Resolved source roots for the recap IO shell
 // ---------------------------------------------------------------------------
 
-/// Filesystem roots for the four sources wired into the M3 recap.
+/// Filesystem roots for every source wired into recap and events.
 ///
 /// Decoupled from the bin-side `config::SourceRoots` so the library recap
 /// shell stays independent of the CLI's config type; `cli.rs` builds this from
@@ -76,6 +74,12 @@ pub struct RecapRoots {
     pub pi_sessions: PathBuf,
     /// pi observability logs root (`~/.pi/agent/logs`).
     pub pi_observability: PathBuf,
+    /// AGY CLI log root (`~/.gemini/antigravity-cli/log`).
+    pub agy: PathBuf,
+    /// Harness-deck reports root (`~/.harness/reports`).
+    pub harness_deck: PathBuf,
+    /// Repository or workspace root scanned for `.beads/interactions.jsonl` (`~/git`).
+    pub beads: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,12 +137,12 @@ pub struct Recap {
     pub per_repo: Vec<RepoTally>,
     /// `commit_evidence` highlights, sorted by `ts` ascending.
     pub commits: Vec<CommitHighlight>,
-    /// All gaps: the six fixed ledger + the not-wired scope gap + dynamic gaps.
+    /// All gaps: the six fixed ledger plus dynamic gaps.
     pub gaps: Vec<GapNote>,
 }
 
 /// The pure recap core — filter by window, tally, collect commits, prepend the
-/// fixed ledger + not-wired gap. No filesystem, no clock.
+/// fixed ledger. No filesystem, no clock.
 ///
 /// `cutoff` is a UTC epoch-second floor (`None` = no filtering, include all).
 /// `scanned` is the set of sources the run attempted (so a source with zero
@@ -216,9 +220,8 @@ pub fn recap(
 
     commits.sort_by(|a, b| a.ts.cmp(&b.ts));
 
-    // Fixed ledger + not-wired scope gap first (invariant #4), then dynamic.
+    // Fixed ledger first (invariant #4), then dynamic.
     let mut gaps = gaps::fixed_ledger();
-    gaps.push(gaps::sources_not_wired());
     gaps.extend(dynamic_gaps);
 
     Recap {
@@ -235,8 +238,7 @@ pub fn recap(
 // IO shell
 // ---------------------------------------------------------------------------
 
-/// Discover + read + parse every wired source (claude-code, codex,
-/// pi-session, pi-observability) into a flat event stream, with no window
+/// Discover + read + parse every wired source into a flat event stream, with no window
 /// filtering applied. The shared IO shell behind both [`run`] (which tallies,
 /// filters by cutoff, and discards the stream) and hindsight's `events` CLI
 /// subcommand (which filters and streams the events as-is instead of
@@ -250,6 +252,9 @@ pub fn collect_events(roots: &RecapRoots) -> (Vec<Event>, Vec<GapNote>) {
     scan_codex(&roots.codex, &mut events, &mut dynamic_gaps);
     scan_pi_session(&roots.pi_sessions, &mut events, &mut dynamic_gaps);
     scan_pi_observability(&roots.pi_observability, &mut events, &mut dynamic_gaps);
+    scan_agy(&roots.agy, &mut events, &mut dynamic_gaps);
+    scan_harness_deck(&roots.harness_deck, &mut events, &mut dynamic_gaps);
+    scan_beads(&roots.beads, &mut events, &mut dynamic_gaps);
 
     (events, dynamic_gaps)
 }
@@ -277,6 +282,9 @@ pub fn run(roots: &RecapRoots, since_raw: &str, now: SystemTime) -> Result<Recap
         Source::Codex,
         Source::PiSession,
         Source::PiObservability,
+        Source::Agy,
+        Source::HarnessDeck,
+        Source::Beads,
     ];
     Ok(recap(since_raw, events, dynamic_gaps, &scanned, Some(cutoff)))
 }
@@ -323,6 +331,39 @@ fn scan_pi_observability(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<Ga
         Source::PiObservability,
         pi::discover_observability_files,
         |path, contents| pi::parse_observability_str(path, contents).into_generic(),
+        events,
+        gaps,
+    );
+}
+
+fn scan_agy(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
+    scan_source(
+        root,
+        Source::Agy,
+        agy::discover_log_files,
+        |path, contents| agy::parse_str(path, contents).into_generic(),
+        events,
+        gaps,
+    );
+}
+
+fn scan_harness_deck(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
+    scan_source(
+        root,
+        Source::HarnessDeck,
+        harness_deck::discover_report_files,
+        |path, contents| harness_deck::parse_str(path, contents).into_generic(),
+        events,
+        gaps,
+    );
+}
+
+fn scan_beads(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
+    scan_source(
+        root,
+        Source::Beads,
+        beads::discover_interactions_files,
+        |path, contents| beads::parse_str(path, contents).into_generic(),
         events,
         gaps,
     );
@@ -430,6 +471,45 @@ impl IntoParsedSource for pi::PiSessionParseResult {
 }
 
 impl IntoParsedSource for pi::PiObservabilityParseResult {
+    fn into_generic(self) -> ParsedSource {
+        ParsedSource {
+            events: self.events,
+            record_gaps: self
+                .gaps
+                .into_iter()
+                .map(|g| (g.path, g.line, g.reason))
+                .collect(),
+        }
+    }
+}
+
+impl IntoParsedSource for agy::AgyParseResult {
+    fn into_generic(self) -> ParsedSource {
+        ParsedSource {
+            events: self.events,
+            record_gaps: self
+                .gaps
+                .into_iter()
+                .map(|g| (g.path, g.line, g.reason))
+                .collect(),
+        }
+    }
+}
+
+impl IntoParsedSource for harness_deck::HarnessDeckParseResult {
+    fn into_generic(self) -> ParsedSource {
+        ParsedSource {
+            events: self.events,
+            record_gaps: self
+                .gaps
+                .into_iter()
+                .map(|g| (g.path, g.line, g.reason))
+                .collect(),
+        }
+    }
+}
+
+impl IntoParsedSource for beads::BeadsParseResult {
     fn into_generic(self) -> ParsedSource {
         ParsedSource {
             events: self.events,
@@ -804,12 +884,15 @@ mod tests {
         (events, gaps)
     }
 
-    fn scanned_sources() -> [Source; 4] {
+    fn scanned_sources() -> [Source; 7] {
         [
             Source::ClaudeCode,
             Source::Codex,
             Source::PiSession,
             Source::PiObservability,
+            Source::Agy,
+            Source::HarnessDeck,
+            Source::Beads,
         ]
     }
 
@@ -877,11 +960,11 @@ mod tests {
     }
 
     #[test]
-    fn recap_gaps_always_lead_with_the_six_ledger_then_not_wired() {
+    fn recap_gaps_always_lead_with_the_six_fixed_ledger_entries() {
         let (events, dynamic_gaps) = fixture_events_and_gaps();
         let r = recap("all", events, dynamic_gaps, &scanned_sources(), Some(0));
 
-        assert!(r.gaps.len() >= 7, "at least the six ledger + not-wired gap");
+        assert!(r.gaps.len() >= 6, "at least the six fixed ledger gaps");
         let codes: Vec<GapCode> = r.gaps.iter().map(|g| g.code).collect();
         assert_eq!(
             codes[..6],
@@ -894,7 +977,6 @@ mod tests {
                 GapCode::AgyGlogOnly,
             ]
         );
-        assert_eq!(codes[6], GapCode::SourcesNotWired);
     }
 
     #[test]
@@ -923,10 +1005,9 @@ mod tests {
             r.per_source.iter().all(|t| t.events == 0),
             "per-source counts must all be zero in an empty window"
         );
-        // The six ledger + not-wired gap still appear even in an empty window.
+        // The six fixed ledger gaps still appear even in an empty window.
         let codes: Vec<GapCode> = r.gaps.iter().map(|g| g.code).collect();
         assert!(codes.contains(&GapCode::Ralph));
-        assert!(codes.contains(&GapCode::SourcesNotWired));
     }
 
     #[test]
@@ -946,6 +1027,9 @@ mod tests {
             codex: manifest.join("tests/fixtures/codex"),
             pi_sessions: manifest.join("tests/fixtures/pi-session"),
             pi_observability: manifest.join("tests/fixtures/pi-observability"),
+            agy: manifest.join("tests/fixtures/agy"),
+            harness_deck: manifest.join("tests/fixtures/harness-deck"),
+            beads: manifest.join("tests/fixtures/beads"),
         }
     }
 
@@ -960,10 +1044,9 @@ mod tests {
         assert!(!r.commits.is_empty(), "fixtures must yield commit evidence");
         let codes: Vec<GapCode> = r.gaps.iter().map(|g| g.code).collect();
         assert!(codes.contains(&GapCode::Ralph));
-        assert!(codes.contains(&GapCode::SourcesNotWired));
         assert!(
             codes.contains(&GapCode::AgyGlogOnly),
-            "the agy glog-only ledger gap must appear even though agy is not scanned"
+            "the agy glog-only ledger gap must remain because deep conversations are unparsed"
         );
     }
 
@@ -974,6 +1057,9 @@ mod tests {
             codex: PathBuf::from("/does/not/exist/codex"),
             pi_sessions: PathBuf::from("/does/not/exist/pi-session"),
             pi_observability: PathBuf::from("/does/not/exist/pi-obs"),
+            agy: PathBuf::from("/does/not/exist/agy"),
+            harness_deck: PathBuf::from("/does/not/exist/harness-deck"),
+            beads: PathBuf::from("/does/not/exist/beads"),
         };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = run(&roots, "24h", now).expect("missing roots are gaps, not fatal");
@@ -986,15 +1072,15 @@ mod tests {
             .collect();
         assert_eq!(
             missing.len(),
-            4,
-            "each of the four wired roots must report a missing-root gap"
+            7,
+            "each wired root must report a missing-root gap"
         );
     }
 
     // -- collect_events / resolve_cutoff (the `events` CLI command's IO shell) --
 
     #[test]
-    fn collect_events_returns_unfiltered_events_from_all_four_fixture_roots() {
+    fn collect_events_returns_unfiltered_events_from_all_fixture_roots() {
         let (events, _gaps) = collect_events(&fixture_roots());
 
         assert!(!events.is_empty(), "fixtures must yield events");
@@ -1004,6 +1090,9 @@ mod tests {
         assert!(sources.contains(&Source::Codex));
         assert!(sources.contains(&Source::PiSession));
         assert!(sources.contains(&Source::PiObservability));
+        assert!(sources.contains(&Source::Agy));
+        assert!(sources.contains(&Source::HarnessDeck));
+        assert!(sources.contains(&Source::Beads));
     }
 
     #[test]

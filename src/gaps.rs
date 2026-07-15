@@ -6,15 +6,13 @@
 //! (invariant #4). This module owns the [`GapNote`] type, the fixed ledger
 //! ([`fixed_ledger`]), and appenders for dynamically discovered gaps (missing
 //! source root, parse failure, unresolved join, unreadable commit-message
-//! file). The M3 scope gap — agy/guardian sources not yet wired — is
-//! [`sources_not_wired`]; it is reported (never silently omitted) until M4
-//! lands those parsers.
+//! file).
 
 use crate::event::{RawRef, Source};
 use std::path::Path;
 
-/// Stable codes for coverage gaps — the six shared-ledger entries, the M3
-/// scope gap, and dynamically discovered gap categories.
+/// Stable codes for coverage gaps — the six shared-ledger entries and
+/// dynamically discovered gap categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GapCode {
     /// `ralph`: zero durable logs — iterations reconstructable only via backend transcripts + git.
@@ -29,8 +27,6 @@ pub enum GapCode {
     UnboundedRetention,
     /// `agy`: glog text only; conversation DBs unparsed in v1.
     AgyGlogOnly,
-    /// M3 scope: agy + full guardian parsing land in M4; their absence is reported.
-    SourcesNotWired,
     /// Dynamically discovered: a source root was missing/unreadable.
     MissingSourceRoot,
     /// Dynamically discovered: a record failed to parse.
@@ -93,7 +89,6 @@ impl GapNote {
             return source_label(source).to_string();
         }
         match self.code {
-            GapCode::SourcesNotWired => "M4".to_string(),
             GapCode::MissingSourceRoot => "missing".to_string(),
             GapCode::ParseFailure => "parse".to_string(),
             GapCode::UnresolvedJoin => "join".to_string(),
@@ -161,20 +156,6 @@ pub fn fixed_ledger() -> Vec<GapNote> {
             raw_ref: None,
         },
     ]
-}
-
-/// M3 scope gap: agy + full guardian parsing land in M4. Until then their
-/// absence is reported, never silently omitted.
-#[must_use]
-pub fn sources_not_wired() -> GapNote {
-    GapNote {
-        code: GapCode::SourcesNotWired,
-        source: None,
-        title: "agy/guardian sources not yet wired (M4)".to_string(),
-        detail: "The agy lifecycle+quota glog parser and the full guardian_decision schema (mode/category/decision/outcome/target with the 200-char truncation invariant) land in M4. Until then these sources contribute zero events to the recap; pi-observability's minimal guardian_decision pass-through events are present but carry only ts/session/event.".to_string(),
-        level: GapLevel::Warn,
-        raw_ref: None,
-    }
 }
 
 /// A configured source root was missing or not a directory.
@@ -312,16 +293,6 @@ mod tests {
     }
 
     #[test]
-    fn sources_not_wired_is_the_m4_scope_gap() {
-        let gap = sources_not_wired();
-        assert_eq!(gap.code, GapCode::SourcesNotWired);
-        assert_eq!(gap.level, GapLevel::Warn);
-        assert!(gap.title.contains("agy/guardian"));
-        assert!(gap.detail.contains("M4"));
-        assert!(gap.source.is_none());
-    }
-
-    #[test]
     fn from_record_gap_classifies_unreadable_commit_files() {
         let gap = from_record_gap(
             Source::ClaudeCode,
@@ -393,8 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn pill_tag_uses_category_for_fleet_and_scope_gaps() {
-        assert_eq!(sources_not_wired().pill_tag(), "M4");
+    fn pill_tag_uses_fleet_category_for_fixed_gaps() {
         assert_eq!(fixed_ledger()[0].pill_tag(), "fleet");
     }
 }

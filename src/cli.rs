@@ -1,7 +1,7 @@
 //! Hand-rolled subcommand parsing and exit-code convention.
 //!
 //! Mirror of `harness-conductor/src/cli.rs` — no `clap`, no `getopts`.
-//! Exit codes: 0 ok (only the expected ledger/scope gaps), 1 recap discovered
+//! Exit codes: 0 ok (only the expected fixed-ledger gaps), 1 recap discovered
 //! dynamic gaps/parse failures, 2 usage/config error. The recap subcommand
 //! discovers + parses the wired sources, writes a harness-deck report, and
 //! prints its path. The events subcommand discovers + parses the same wired
@@ -99,6 +99,9 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         codex: roots.codex,
         pi_sessions: roots.pi_sessions,
         pi_observability: roots.pi_observability,
+        agy: roots.agy,
+        harness_deck: roots.harness_deck,
+        beads: roots.beads,
     };
 
     let now = SystemTime::now();
@@ -142,8 +145,8 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
     }
 }
 
-/// A gap discovered live during this run (not the always-present fixed ledger
-/// or the M4 not-wired scope gap) — the signal for exit code 1.
+/// A gap discovered live during this run (not the always-present fixed ledger)
+/// — the signal for exit code 1.
 fn is_dynamic_gap(code: GapCode) -> bool {
     matches!(
         code,
@@ -217,6 +220,9 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         codex: roots.codex,
         pi_sessions: roots.pi_sessions,
         pi_observability: roots.pi_observability,
+        agy: roots.agy,
+        harness_deck: roots.harness_deck,
+        beads: roots.beads,
     };
 
     let now = SystemTime::now();
@@ -364,6 +370,9 @@ mod tests {
             codex: manifest.join("tests/fixtures/codex"),
             pi_sessions: manifest.join("tests/fixtures/pi-session"),
             pi_observability: manifest.join("tests/fixtures/pi-observability"),
+            agy: manifest.join("tests/fixtures/agy"),
+            harness_deck: manifest.join("tests/fixtures/harness-deck"),
+            beads: manifest.join("tests/fixtures/beads"),
         }
     }
 

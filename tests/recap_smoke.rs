@@ -19,7 +19,7 @@
 //! the parsers see in unit tests — the only thing this test adds is the
 //! real `discover_*` + `fs::read_to_string` + `recap::run` IO shell
 //! (covered as a unit test for *one* root in `recap::tests`, but never
-//! previously for all four wired sources simultaneously).
+//! previously for every wired source simultaneously).
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -51,12 +51,12 @@ fn gate_active() -> bool {
     }
 }
 
-/// Build the four `RecapRoots` for the checked-in synthetic fixture tree.
+/// Build every `RecapRoots` entry for the checked-in synthetic fixture tree.
 ///
 /// `CARGO_MANIFEST_DIR` is the absolute path to the `hindsight` crate root
 /// (set by cargo for tests in this package), so the resulting roots are
 /// hermetic — they never point at `~/.claude` / `~/.pi` / `~/.codex` /
-/// `~/.gemini` regardless of the host environment.
+/// `~/.gemini` / `~/.harness` / `~/git` regardless of the host environment.
 fn fixture_roots() -> RecapRoots {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixtures = manifest.join("tests").join("fixtures");
@@ -65,6 +65,9 @@ fn fixture_roots() -> RecapRoots {
         codex: fixtures.join("codex"),
         pi_sessions: fixtures.join("pi-session"),
         pi_observability: fixtures.join("pi-observability"),
+        agy: fixtures.join("agy"),
+        harness_deck: fixtures.join("harness-deck"),
+        beads: fixtures.join("beads"),
     }
 }
 
@@ -100,7 +103,7 @@ fn recap_end_to_end_against_synthetic_fixture_tree() {
          checked-in fixtures empty or undiscoverable"
     );
 
-    // 2. The recap tallies cover all four wired sources, in stable order.
+    // 2. The recap tallies cover every wired source, in stable order.
     let sources: Vec<Source> = r.per_source.iter().map(|t| t.source).collect();
     assert!(
         sources.contains(&Source::ClaudeCode),
@@ -118,9 +121,18 @@ fn recap_end_to_end_against_synthetic_fixture_tree() {
         sources.contains(&Source::PiObservability),
         "pi-observability source tally missing"
     );
+    assert!(sources.contains(&Source::Agy), "agy source tally missing");
+    assert!(
+        sources.contains(&Source::HarnessDeck),
+        "harness-deck source tally missing"
+    );
+    assert!(
+        sources.contains(&Source::Beads),
+        "beads source tally missing"
+    );
 
-    // 3. The six fixed-ledger gaps + the not-wired scope gap appear
-    //    unconditionally (invariant #4), even on a clean run.
+    // 3. The six fixed-ledger gaps appear unconditionally (invariant #4),
+    //    even on a clean run.
     let codes: Vec<GapCode> = r.gaps.iter().map(|g| g.code).collect();
     let expected_ledger = [
         GapCode::Ralph,
@@ -129,7 +141,6 @@ fn recap_end_to_end_against_synthetic_fixture_tree() {
         GapCode::CodexSqlite,
         GapCode::UnboundedRetention,
         GapCode::AgyGlogOnly,
-        GapCode::SourcesNotWired,
     ];
     for code in expected_ledger {
         assert!(
@@ -163,6 +174,9 @@ fn recap_end_to_end_against_synthetic_fixture_tree() {
             ("codex", &roots.codex),
             ("pi-session", &roots.pi_sessions),
             ("pi-observability", &roots.pi_observability),
+            ("agy", &roots.agy),
+            ("harness-deck", &roots.harness_deck),
+            ("beads", &roots.beads),
         ] {
             for live in [".claude", ".pi", ".codex", ".gemini"] {
                 let live_root = home.join(live);
@@ -176,7 +190,7 @@ fn recap_end_to_end_against_synthetic_fixture_tree() {
     }
 }
 
-/// The four fixture roots must all exist on disk; if any is missing this
+/// The fixture roots must all exist on disk; if any is missing this
 /// surfaces a clear "fixture drift" failure rather than a confusing
 /// "0 events" recap.
 fn assert_tree_present(roots: &RecapRoots) {
@@ -185,6 +199,9 @@ fn assert_tree_present(roots: &RecapRoots) {
         ("codex", &roots.codex),
         ("pi-session", &roots.pi_sessions),
         ("pi-observability", &roots.pi_observability),
+        ("agy", &roots.agy),
+        ("harness-deck", &roots.harness_deck),
+        ("beads", &roots.beads),
     ];
     for (label, path) in entries {
         assert!(
@@ -201,6 +218,15 @@ fn assert_tree_present(roots: &RecapRoots) {
         (roots.codex.as_path(), "session.jsonl"),
         (roots.pi_sessions.as_path(), "session.jsonl"),
         (roots.pi_observability.as_path(), "session.jsonl"),
+        (roots.agy.as_path(), "cli-20260701_185852.log"),
+        (
+            roots.harness_deck.as_path(),
+            "hindsight-fixture/run-20260701/report.json",
+        ),
+        (
+            roots.beads.as_path(),
+            "hindsight-fixture/.beads/interactions.jsonl",
+        ),
     ];
     for (root, file_name) in spot_checks {
         let path = root.join(file_name);
