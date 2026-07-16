@@ -14,12 +14,13 @@ use std::time::Duration;
 pub const APPLICATION_ID: u32 = 0x484E_4453;
 
 /// Latest schema version understood by this build.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
     (2, include_str!("../migrations/0002_source_file_checkpoints.sql")),
+    (3, include_str!("../migrations/0003_conductor_reviewer.sql")),
 ];
 
 /// Error returned when the derived Hindsight store cannot be opened or managed.
@@ -381,7 +382,7 @@ mod tests {
 
         let store = Store::open(&db_path).expect("migrate version-one database");
 
-        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(store.schema_version().expect("schema version"), SCHEMA_VERSION);
         let (path, checkpoint): (String, String) = store
             .conn
             .query_row(

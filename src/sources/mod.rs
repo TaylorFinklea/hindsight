@@ -7,6 +7,7 @@ pub mod agy;
 pub mod beads;
 pub mod claude_code;
 pub mod codex;
+pub mod conductor;
 pub mod guardian;
 pub mod harness_deck;
 pub mod pi;
