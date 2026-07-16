@@ -219,13 +219,13 @@ struct AttemptBuilder {
 }
 
 /// Parse one `<run-dir>` containing `manifest.json` and `events.jsonl`.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
     let manifest_path = run_dir.join("manifest.json");
     let mut result = ConductorParseResult::default();
-    let manifest = match read_json::<Manifest>(&manifest_path, &mut result.gaps) {
-        Some(manifest) => manifest,
-        None => return result,
+    let Some(manifest) = read_json::<Manifest>(&manifest_path, &mut result.gaps) else {
+        return result;
     };
     if manifest.schema != RUN_SCHEMA {
         result.gaps.push(gap(
@@ -279,6 +279,17 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
     }
     if !manifest.limits.is_object() {
         result.gaps.push(gap(&manifest_path, 1, "limits must be an object"));
+    }
+    validate_target(&manifest.target, &manifest_path, 1, &mut result.gaps);
+    if manifest.lifecycle == "finished" && manifest.outcome.as_deref().is_none_or(str::is_empty) {
+        result
+            .gaps
+            .push(gap(&manifest_path, 1, "finished manifest is missing outcome"));
+    }
+    if manifest.lifecycle != "finished" && manifest.outcome.is_some() {
+        result
+            .gaps
+            .push(gap(&manifest_path, 1, "non-terminal manifest has an outcome"));
     }
 
     let target = target_ref(&manifest.target);
@@ -413,6 +424,17 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
                 "event identity does not match manifest",
             ));
         }
+        validate_target(&event.target, &events_path, line_number, &mut result.gaps);
+        validate_usage(&event.usage, &events_path, line_number, &mut result.gaps);
+        if matches!(event.kind.as_str(), "verify_finished" | "review_finished")
+            && event.outcome.as_deref().is_none_or(str::is_empty)
+        {
+            result.gaps.push(gap(
+                &events_path,
+                line_number,
+                format!("{} is missing outcome", event.kind),
+            ));
+        }
         let mut event = event;
         event.artifact_refs.retain(|artifact| {
             validate_artifact(run_dir, &events_path, artifact, &mut result.gaps)
@@ -448,6 +470,14 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
             text.lines().count() as u64,
             "manifest outcome does not match run_finished",
         ));
+    }
+    if let Some((event, line)) = events.last()
+        && event.kind == "run_finished"
+        && event.outcome.as_deref().is_none_or(str::is_empty)
+    {
+        result
+            .gaps
+            .push(gap(&events_path, *line, "run_finished is missing outcome"));
     }
     derive_attempts(&manifest, &events, run_dir, &mut result);
     result
@@ -494,7 +524,11 @@ pub fn ingest_run(
     transaction
         .execute(
             "INSERT INTO source_files (source, path, fingerprint, size_bytes, cursor, status, updated_at) VALUES ('conductor', ?1, ?2, ?3, ?3, 'indexed', 'conductor') ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint, size_bytes=excluded.size_bytes, cursor=excluded.cursor, status=excluded.status, updated_at=excluded.updated_at",
-            params![path, fingerprint, manifest_bytes.len() as i64],
+            params![
+                path,
+                fingerprint,
+                i64::try_from(manifest_bytes.len()).unwrap_or(i64::MAX)
+            ],
         )
         .map_err(|error| ConductorIngestError::new(format!("store conductor source: {error}")))?;
     let source_id: i64 = transaction
@@ -513,7 +547,13 @@ pub fn ingest_run(
         report.gaps_written += transaction
             .execute(
                 "INSERT OR IGNORE INTO coverage_gaps (id, source_file_id, code, level, detail, raw_path, raw_line, observed_at) VALUES (?1, ?2, 'conductor-schema', 'err', ?3, ?4, ?5, 'conductor')",
-                params![id, source_id, item.reason, item.path, item.line as i64],
+                params![
+                    id,
+                    source_id,
+                    item.reason,
+                    item.path,
+                    i64::try_from(item.line).unwrap_or(i64::MAX)
+                ],
             )?;
     }
     let Some(run) = parsed.run.as_ref() else {
@@ -555,6 +595,7 @@ pub fn ingest_run(
     Ok(report)
 }
 
+#[allow(clippy::too_many_lines)]
 fn derive_attempts(
     manifest: &Manifest,
     events: &[(RunEvent, u64)],
@@ -574,6 +615,13 @@ fn derive_attempts(
                 ));
                 continue;
             };
+            if active.contains_key(&profile_id) {
+                result.gaps.push(gap(
+                    &run_dir.join("events.jsonl"),
+                    *line,
+                    format!("attempt_started repeats active profile_id {profile_id:?}"),
+                ));
+            }
             let id = format!("{}-attempt-{:03}", manifest.run_id, builders.len() + 1);
             builders.push(AttemptBuilder {
                 attempt: ConductorAttempt {
@@ -595,15 +643,12 @@ fn derive_attempts(
             });
             active.insert(profile_id, builders.len() - 1);
         } else if let Some(profile_id) = profile {
-            let index = active
-                .get(&profile_id)
-                .copied()
-                .or_else(|| builders.last().map(|_| builders.len() - 1));
+            let index = active.get(&profile_id).copied();
             match event.kind.as_str() {
                 "attempt_finished" => {
                     if let Some(index) = index {
                         builders[index].attempt.completed_at = Some(event.ts.clone());
-                        builders[index].attempt.outcome = event.outcome.clone();
+                        builders[index].attempt.outcome.clone_from(&event.outcome);
                         builders[index].attempt.input_tokens = event
                             .usage
                             .input_tokens
@@ -618,16 +663,22 @@ fn derive_attempts(
                             .clone()
                             .or_else(|| builders[index].attempt.cost_usd.clone());
                         active.remove(&profile_id);
+                    } else {
+                        result.gaps.push(gap(
+                            &run_dir.join("events.jsonl"),
+                            *line,
+                            format!("attempt_finished has no active profile_id {profile_id:?}"),
+                        ));
                     }
                 }
                 "verify_finished" => {
                     if let Some(index) = index {
-                        builders[index].attempt.verifier_ref = event.outcome.clone();
+                        builders[index].attempt.verifier_ref.clone_from(&event.outcome);
                     }
                 }
                 "review_finished" => {
                     if let Some(index) = index {
-                        builders[index].attempt.reviewer_ref = event.outcome.clone();
+                        builders[index].attempt.reviewer_ref.clone_from(&event.outcome);
                     }
                 }
                 _ => {}
@@ -635,9 +686,9 @@ fn derive_attempts(
         } else if matches!(event.kind.as_str(), "verify_finished" | "review_finished") {
             if let Some(builder) = builders.last_mut() {
                 if event.kind == "verify_finished" {
-                    builder.attempt.verifier_ref = event.outcome.clone();
+                    builder.attempt.verifier_ref.clone_from(&event.outcome);
                 } else {
-                    builder.attempt.reviewer_ref = event.outcome.clone();
+                    builder.attempt.reviewer_ref.clone_from(&event.outcome);
                 }
             }
         }
@@ -672,10 +723,41 @@ fn derive_attempts(
             }
         }
     }
+    if manifest.lifecycle == "finished" && !active.is_empty() {
+        result.gaps.push(gap(
+            &run_dir.join("events.jsonl"),
+            events.last().map_or(1, |(_, line)| *line),
+            "finished run has an incomplete attempt",
+        ));
+    }
     result.attempts = builders
         .into_iter()
         .map(|builder| builder.attempt)
         .collect();
+}
+
+fn validate_target(target: &Target, path: &Path, line: u64, gaps: &mut Vec<ConductorGap>) {
+    if target.repo.trim().is_empty() {
+        gaps.push(gap(path, line, "target repo must not be empty"));
+    }
+    if target.bead.as_deref().is_some_and(|bead| bead.trim().is_empty()) {
+        gaps.push(gap(path, line, "target bead must not be empty"));
+    }
+}
+
+fn validate_usage(usage: &Usage, path: &Path, line: u64, gaps: &mut Vec<ConductorGap>) {
+    if usage.input_tokens.is_some_and(|tokens| tokens < 0)
+        || usage.output_tokens.is_some_and(|tokens| tokens < 0)
+    {
+        gaps.push(gap(path, line, "usage token counts must not be negative"));
+    }
+    if usage
+        .cost_usd
+        .as_deref()
+        .is_some_and(|cost| cost.trim().is_empty())
+    {
+        gaps.push(gap(path, line, "usage cost_usd must not be empty"));
+    }
 }
 
 fn read_json<T: for<'a> Deserialize<'a>>(path: &Path, gaps: &mut Vec<ConductorGap>) -> Option<T> {
@@ -818,6 +900,7 @@ fn gap(path: &Path, line: u64, reason: impl Into<String>) -> ConductorGap {
 mod tests {
     use super::*;
     use crate::store::Store;
+    use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -834,86 +917,57 @@ mod tests {
         root
     }
 
-    fn write_run(root: &Path, lifecycle: &str, outcome: Option<&str>) {
-        let run_id = root.file_name().expect("run name").to_string_lossy();
-        let manifest = serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "run_id": run_id,
-            "job": "work",
-            "target": {"repo": "/repo", "bead": "hindsight-conductor-runs"},
-            "created_at": "2026-07-16T00:00:00Z",
-            "updated_at": "2026-07-16T00:01:00Z",
-            "approved_profiles": {"profiles": ["profile-a"]},
-            "limits": {},
-            "verifier": {"mechanical": "cargo test conductor_source", "qualitative": "review"},
-            "artifacts": [],
-            "lifecycle": lifecycle,
-            "outcome": outcome
-        });
-        let target = serde_json::json!({"repo": "/repo", "bead": "hindsight-conductor-runs"});
-        let event =
-            |seq: u64, kind: &str, profile_id: Option<&str>, event_outcome: Option<&str>| {
-                serde_json::json!({
-                    "schema": EVENT_SCHEMA,
-                    "event_id": format!("{run_id}-{seq:06}"),
-                    "run_id": run_id,
-                    "seq": seq,
-                    "ts": format!("2026-07-16T00:00:{seq:02}Z"),
-                    "kind": kind,
-                    "job": "work",
-                    "profile_id": profile_id,
-                    "target": target,
-                    "artifact_refs": [],
-                    "outcome": event_outcome
-                })
-            };
-        let mut events = vec![
-            event(1, "run_started", None, Some("started")),
-            event(2, "attempt_started", Some("profile-a"), Some("running")),
-            event(3, "attempt_finished", Some("profile-a"), Some("passed")),
-        ];
-        if let Some(outcome) = outcome {
-            events.push(event(4, "run_finished", None, Some(outcome)));
+    fn fixture_run(run_id: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/conductor/runs")
+            .join(run_id)
+    }
+
+    fn copy_dir(source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let source = entry.path();
+            let destination = destination.join(entry.file_name());
+            if source.is_dir() {
+                copy_dir(&source, &destination);
+            } else {
+                fs::copy(source, destination).unwrap();
+            }
         }
-        fs::write(
-            root.join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            root.join("events.jsonl"),
-            events
-                .into_iter()
-                .map(|event| serde_json::to_string(&event).unwrap() + "\n")
-                .collect::<String>(),
-        )
-        .unwrap();
+    }
+
+    fn copied_fixture(run_id: &str, label: &str) -> (PathBuf, PathBuf) {
+        let parent = temp(label);
+        let root = parent.join(run_id);
+        copy_dir(&fixture_run(run_id), &root);
+        (parent, root)
     }
 
     #[test]
     fn conductor_source_parses_complete_interrupted_resumed_and_failed_runs() {
-        for (label, lifecycle, outcome) in [
-            ("complete", "finished", Some("passed")),
-            ("interrupted", "running", None),
-            ("resumed", "finished", Some("resumed")),
-            ("failed", "finished", Some("failed")),
+        for (label, expected_job, expected_outcome) in [
+            ("complete-20260716", "work", Some("passed")),
+            ("interrupted-20260716", "consult", None),
+            ("resumed-20260716", "arena", Some("passed")),
+            ("failed-20260716", "review", Some("failed")),
         ] {
-            let root = temp(label);
-            write_run(&root, lifecycle, outcome);
+            let root = fixture_run(label);
             let result = parse_run_dir(&root);
-            assert_eq!(result.run.as_ref().expect("run").job, "work");
-            assert_eq!(result.attempts.len(), 1);
-            assert_eq!(result.attempts[0].profile_id, "profile-a");
+            assert_eq!(result.run.as_ref().expect("run").job, expected_job);
+            assert_eq!(result.run.as_ref().and_then(|run| run.outcome.as_deref()), expected_outcome);
+            assert!(!result.attempts.is_empty());
             assert!(result.gaps.is_empty(), "{label}: {:?}", result.gaps);
-            fs::remove_dir_all(root).unwrap();
         }
+        let invalid = parse_run_dir(&fixture_run("schema-invalid-20260716"));
+        assert!(invalid.run.is_none());
+        assert!(invalid.gaps.iter().any(|gap| gap.reason.contains("unknown schema")));
     }
 
     #[test]
     fn conductor_source_ingest_is_idempotent_and_keeps_scorecard_dimensions() {
-        let root = temp("ingest");
-        write_run(&root, "finished", Some("passed"));
-        let db = root.join("hindsight.sqlite3");
+        let root = fixture_run("complete-20260716");
+        let db = temp("ingest").join("hindsight.sqlite3");
         let mut store = Store::open(&db).unwrap();
         let first = ingest_run(&root, &mut store).unwrap();
         let second = ingest_run(&root, &mut store).unwrap();
@@ -928,15 +982,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row.0, "work");
-        assert_eq!(row.1, "profile-a");
+        assert_eq!(row.1, "profile-sol");
         assert_eq!(row.2, "passed");
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn conductor_source_ingest_resumes_with_new_attempts_without_replacing_prior_rows() {
+        let (parent, root) = copied_fixture("interrupted-20260716", "resume");
+        let db = parent.join("hindsight.sqlite3");
+        let mut store = Store::open(&db).unwrap();
+        let first = ingest_run(&root, &mut store).unwrap();
+        assert_eq!(first.attempts_written, 1);
+
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        manifest["lifecycle"] = Value::String("finished".to_string());
+        manifest["updated_at"] = Value::String("2026-07-16T01:02:00Z".to_string());
+        manifest["outcome"] = Value::String("passed".to_string());
+        fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let target = r#"{"repo":"/fixture/repo","bead":null}"#;
+        let events = format!(
+            "{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000003\",\"run_id\":\"interrupted-20260716\",\"seq\":3,\"ts\":\"2026-07-16T01:01:00Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000004\",\"run_id\":\"interrupted-20260716\",\"seq\":4,\"ts\":\"2026-07-16T01:01:10Z\",\"kind\":\"attempt_started\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"running\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000005\",\"run_id\":\"interrupted-20260716\",\"seq\":5,\"ts\":\"2026-07-16T01:01:30Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000006\",\"run_id\":\"interrupted-20260716\",\"seq\":6,\"ts\":\"2026-07-16T01:02:00Z\",\"kind\":\"run_finished\",\"job\":\"consult\",\"profile_id\":null,\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n"
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("events.jsonl"))
+            .unwrap()
+            .write_all(events.as_bytes())
+            .unwrap();
+
+        let second = ingest_run(&root, &mut store).unwrap();
+        assert_eq!(second.attempts_written, 1);
+        let count: i64 = store
+            .connection_mut()
+            .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let outcomes: Vec<String> = {
+            let mut statement = store
+                .connection_mut()
+                .prepare("SELECT outcome FROM attempts ORDER BY id")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(outcomes, vec!["passed", "passed"]);
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
     fn conductor_source_surfaces_schema_sequence_and_hash_gaps() {
-        let root = temp("invalid");
-        write_run(&root, "finished", Some("passed"));
+        let (parent, root) = copied_fixture("complete-20260716", "invalid-schema");
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
         manifest["schema"] = Value::String("conductor/run@2".to_string());
@@ -953,7 +1053,8 @@ mod tests {
                 .any(|gap| gap.reason.contains("unknown schema"))
         );
 
-        write_run(&root, "finished", Some("passed"));
+        fs::remove_dir_all(&parent).unwrap();
+        let (parent, root) = copied_fixture("resumed-20260716", "invalid-sequence");
         let mut lines = fs::read_to_string(root.join("events.jsonl"))
             .unwrap()
             .lines()
@@ -969,9 +1070,11 @@ mod tests {
                 .any(|gap| gap.reason.contains("sequence gap"))
         );
 
-        write_run(&root, "finished", Some("passed"));
+        fs::remove_dir_all(&parent).unwrap();
+        let (parent, root) = copied_fixture("complete-20260716", "invalid-hash");
         let bytes = b"prompt-like artifact";
         let hash = sha256_hex(bytes);
+        fs::create_dir_all(root.join("artifacts")).unwrap();
         fs::write(root.join("artifacts/prompt.txt"), bytes).unwrap();
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
@@ -994,6 +1097,6 @@ mod tests {
                 .iter()
                 .all(|artifact| !artifact.path.contains("prompt"))
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(parent).unwrap();
     }
 }

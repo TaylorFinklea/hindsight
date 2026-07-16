@@ -3,7 +3,7 @@
 use crate::event::{redacted_tool_summary, Event, Source};
 use crate::gaps::{self, GapCode, GapNote};
 use crate::recap::RecapRoots;
-use crate::sources::{agy, beads, claude_code, codex, harness_deck, pi, DiscoveryResult};
+use crate::sources::{agy, beads, claude_code, codex, conductor, harness_deck, pi, DiscoveryResult};
 use crate::store::Store;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -120,7 +120,27 @@ pub fn run(roots: &RecapRoots, store: &mut Store) -> Result<IngestReport, Ingest
         &observed_at,
         &mut report,
     )?;
+    ingest_conductor(store, roots.conductor.as_path(), &mut report)?;
     Ok(report)
+}
+
+fn ingest_conductor(
+    store: &mut Store,
+    root: &Path,
+    report: &mut IngestReport,
+) -> Result<(), IngestError> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let run_dirs = conductor::discover_run_dirs(root)
+        .map_err(|error| IngestError::new(format!("discover conductor runs: {error}")))?;
+    for run_dir in run_dirs {
+        report.files_scanned += 1;
+        let run_report = conductor::ingest_run(&run_dir, store)
+            .map_err(|error| IngestError::new(format!("ingest conductor run: {error}")))?;
+        report.gaps_written += run_report.gaps_written;
+    }
+    Ok(())
 }
 
 /// Alias for [`run`] for callers that use the operation name rather than the
@@ -897,6 +917,7 @@ mod tests {
             agy: root.join("agy"),
             harness_deck: root.join("harness-deck"),
             beads: root.join("beads"),
+            conductor: root.join("conductor"),
         }
     }
 
@@ -937,7 +958,26 @@ mod tests {
         assert_eq!(second.events_written, 0);
         assert_eq!(second.files_appended, 0);
         assert_eq!(second.files_replayed, 0);
-        assert_eq!(first_counts.0, 12);
+        assert_eq!(first_counts.0, 17);
+        let conn = Connection::open(store.path()).expect("open conductor fixture store");
+        let runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .expect("conductor runs");
+        let attempts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
+            .expect("conductor attempts");
+        let artifacts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |row| row.get(0))
+            .expect("conductor artifacts");
+        let conductor_gaps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM coverage_gaps WHERE code = 'conductor-schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("conductor coverage gaps");
+        assert_eq!((runs, attempts, artifacts), (4, 5, 2));
+        assert!(conductor_gaps >= 1, "schema-invalid fixture must leave a gap");
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 
@@ -959,6 +999,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing,
             beads: source_root.clone(),
+            conductor: root.join("missing-conductor"),
         };
         run(&roots, &mut store).expect("initial ingest");
         let initial = counts(&store).1;
@@ -1012,6 +1053,7 @@ mod tests {
             agy: fixture_roots.agy,
             harness_deck: fixture_roots.harness_deck,
             beads: source_root,
+            conductor: root.join("missing-conductor"),
         };
 
         run(&roots, &mut store).expect("ingest fixtures");
@@ -1059,6 +1101,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
+            conductor: root.join("missing-conductor"),
         };
         run(&roots, &mut store).expect("initial ingest");
         std::fs::OpenOptions::new()
@@ -1107,6 +1150,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
+            conductor: root.join("missing-conductor"),
         };
         match source {
             Source::ClaudeCode => roots.claude_code = source_root,
@@ -1274,6 +1318,7 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
             agy: missing.clone(),
             harness_deck: missing,
             beads: source_root,
+            conductor: root.join("missing-conductor"),
         };
 
         run(&roots, &mut store).expect("ingest incomplete tail");

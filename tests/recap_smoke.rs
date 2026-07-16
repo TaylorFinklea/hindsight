@@ -68,6 +68,7 @@ fn fixture_roots() -> RecapRoots {
         agy: fixtures.join("agy"),
         harness_deck: fixtures.join("harness-deck"),
         beads: fixtures.join("beads"),
+        conductor: fixtures.join("conductor"),
     }
 }
 

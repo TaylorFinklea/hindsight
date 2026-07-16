@@ -80,6 +80,8 @@ pub struct RecapRoots {
     pub harness_deck: PathBuf,
     /// Repository or workspace root scanned for `.beads/interactions.jsonl` (`~/git`).
     pub beads: PathBuf,
+    /// Conductor state root containing `runs/<run-id>` artifacts.
+    pub conductor: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1042,7 @@ mod tests {
             agy: manifest.join("tests/fixtures/agy"),
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
+            conductor: manifest.join("tests/fixtures/conductor"),
         }
     }
 
@@ -1070,6 +1073,7 @@ mod tests {
             agy: PathBuf::from("/does/not/exist/agy"),
             harness_deck: PathBuf::from("/does/not/exist/harness-deck"),
             beads: PathBuf::from("/does/not/exist/beads"),
+            conductor: PathBuf::from("/does/not/exist/conductor"),
         };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = run(&roots, "24h", now).expect("missing roots are gaps, not fatal");
@@ -1140,8 +1144,9 @@ mod tests {
             pi_sessions: missing.clone(),
             pi_observability: missing.clone(),
             agy: missing.clone(),
-            harness_deck: missing,
+            harness_deck: missing.clone(),
             beads: root.clone(),
+            conductor: missing.clone(),
         };
         let (events, gaps) = collect_events(&roots);
 
@@ -1216,6 +1221,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
+            conductor: PathBuf::from("/does/not/exist/conductor"),
         };
         let (events, gaps) = collect_events(&roots);
 

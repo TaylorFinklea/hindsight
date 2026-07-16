@@ -24,12 +24,13 @@ use sha2::{Digest, Sha256};
 const USAGE: &str = "usage: hindsight [--version] [--help] recap --since <RFC3339|24h|7d>
        hindsight events --since <RFC3339|24h|7d> [--source <name>] [--schema <hindsight/event@1|hindsight/event@2>] [--unsafe-include-tool-input]
        hindsight db integrity-check [--path <database>]
+       hindsight db ingest [--path <database>]
        hindsight db rebuild [--path <database>]
 
 Subcommands:
   recap    Discover the wired sources, tally events, write a harness-deck report, print its path.
   events   Stream normalized events as JSONL on stdout. Defaults to hindsight/event@2 envelopes. Pure read: no report is written.
-  db       Manage the rebuildable derived SQLite index. Defaults to ~/.local/share/hindsight/hindsight.sqlite3.
+  db       Manage and ingest the rebuildable derived SQLite index. Defaults to ~/.local/share/hindsight/hindsight.sqlite3.
 
 Options:
   --since <value>                 Required by recap and events. RFC3339 timestamp or relative duration (<N>h|<N>d|<N>m).
@@ -71,6 +72,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum DbCommand {
     IntegrityCheck(PathBuf),
+    Ingest(PathBuf),
     Rebuild(PathBuf),
 }
 
@@ -104,16 +106,55 @@ fn run_db(it: &mut std::vec::IntoIter<String>) -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        DbCommand::Rebuild(path) => match Store::rebuild(&path) {
-            Ok(_) => {
-                println!("hindsight: rebuilt derived database: {}", path.display());
-                ExitCode::SUCCESS
+        DbCommand::Ingest(path) => match Store::open(&path) {
+            Ok(store) => run_store_ingest(store, &path, false),
+            Err(err) => {
+                eprintln!("db: ingest failed: {err}");
+                ExitCode::from(2)
             }
+        },
+        DbCommand::Rebuild(path) => match Store::rebuild(&path) {
+            Ok(store) => run_store_ingest(store, &path, true),
             Err(err) => {
                 eprintln!("db: rebuild failed: {err}");
                 ExitCode::from(2)
             }
         },
+    }
+}
+
+fn run_store_ingest(mut store: Store, path: &Path, rebuilt: bool) -> ExitCode {
+    let roots = match config::SourceRoots::from_env() {
+        Ok(roots) => roots,
+        Err(err) => {
+            eprintln!("db: config error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let recap_roots = RecapRoots {
+        claude_code: roots.claude_code,
+        codex: roots.codex,
+        pi_sessions: roots.pi_sessions,
+        pi_observability: roots.pi_observability,
+        agy: roots.agy,
+        harness_deck: roots.harness_deck,
+        beads: roots.beads,
+        conductor: roots.conductor,
+    };
+    match hindsight::ingest::run(&recap_roots, &mut store) {
+        Ok(report) => {
+            let action = if rebuilt { "rebuilt and ingested" } else { "ingested" };
+            println!(
+                "hindsight: {action} derived database: {} ({} files scanned)",
+                path.display(),
+                report.files_scanned
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("db: ingest failed: {err}");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -139,6 +180,7 @@ fn parse_db_command(it: &mut std::vec::IntoIter<String>) -> std::result::Result<
     };
     match action.as_str() {
         "integrity-check" => Ok(DbCommand::IntegrityCheck(path)),
+        "ingest" => Ok(DbCommand::Ingest(path)),
         "rebuild" => Ok(DbCommand::Rebuild(path)),
         other => Err(format!("unknown db command: {other}")),
     }
@@ -197,6 +239,7 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         agy: roots.agy,
         harness_deck: roots.harness_deck,
         beads: roots.beads,
+        conductor: roots.conductor,
     };
 
     let now = SystemTime::now();
@@ -296,6 +339,7 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         agy: roots.agy,
         harness_deck: roots.harness_deck,
         beads: roots.beads,
+        conductor: roots.conductor,
     };
 
     let now = SystemTime::now();
@@ -539,7 +583,7 @@ fn event_id(event: &Event) -> Result<String, String> {
 /// index. `raw_ref` itself remains unchanged as the exact original path and
 /// record line pointer.
 fn artifact_identity_from_canonical(canonical: &Path) -> Result<ArtifactIdentity, String> {
-    let contents = std::fs::read(&canonical).map_err(|err| {
+    let contents = std::fs::read(canonical).map_err(|err| {
         format!(
             "cannot read raw source artifact {}: {err}",
             canonical.display()
@@ -691,6 +735,7 @@ mod tests {
             agy: manifest.join("tests/fixtures/agy"),
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
+            conductor: manifest.join("tests/fixtures/conductor"),
         }
     }
 
@@ -723,6 +768,17 @@ mod tests {
             rebuild,
             DbCommand::Rebuild(PathBuf::from("/tmp/rebuild.sqlite3"))
         );
+
+        let ingest = parse_db_command(
+            &mut vec![
+                "ingest".to_string(),
+                "--path".to_string(),
+                "/tmp/ingest.sqlite3".to_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("parse ingest");
+        assert_eq!(ingest, DbCommand::Ingest(PathBuf::from("/tmp/ingest.sqlite3")));
     }
 
     fn sample_event(source: Source, ts: &str, input_summary: &str) -> Event {

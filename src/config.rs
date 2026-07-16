@@ -117,6 +117,7 @@ impl Since {
 /// - `agy` → `~/.gemini/antigravity-cli/log`
 /// - `harness_deck` → `~/.harness/reports`
 /// - `beads` → `~/git`
+/// - `conductor` → `~/.local/state/conductor`
 ///
 /// Per-source env var overrides (`HINDSIGHT_CLAUDE_HOME`, `HINDSIGHT_PI_SESSIONS_HOME`,
 /// `HINDSIGHT_CODEX_HOME`, `HINDSIGHT_GEMINI_HOME`,
@@ -138,6 +139,8 @@ pub struct SourceRoots {
     pub harness_deck: PathBuf,
     /// Root directory containing repositories with Beads interaction logs.
     pub beads: PathBuf,
+    /// Root directory containing Conductor run artifacts.
+    pub conductor: PathBuf,
 }
 
 impl SourceRoots {
@@ -163,6 +166,7 @@ impl SourceRoots {
             agy: default_root(home, ".gemini/antigravity-cli/log"),
             harness_deck: default_root(home, ".harness/reports"),
             beads: default_root(home, "git"),
+            conductor: default_root(home, ".local/state/conductor"),
         };
         if let Some(p) = env.claude_home.as_deref() {
             roots.claude_code = expand_tilde_path(p, home);
@@ -181,6 +185,9 @@ impl SourceRoots {
         }
         if let Some(p) = env.beads_home.as_deref() {
             roots.beads = expand_tilde_path(p, home);
+        }
+        if let Some(p) = env.conductor_home.as_deref() {
+            roots.conductor = expand_tilde_path(p, home);
         }
         Ok(roots)
     }
@@ -216,6 +223,8 @@ pub struct EnvOverrides {
     pub harness_deck_home: Option<PathBuf>,
     /// Value of `HINDSIGHT_BEADS_HOME` (override for repository scan root).
     pub beads_home: Option<PathBuf>,
+    /// Value of `HINDSIGHT_CONDUCTOR_HOME` (override for Conductor runs root).
+    pub conductor_home: Option<PathBuf>,
 }
 
 impl EnvOverrides {
@@ -232,6 +241,7 @@ impl EnvOverrides {
             gemini_home: read_path("HINDSIGHT_GEMINI_HOME"),
             harness_deck_home: read_path("HINDSIGHT_HARNESS_DECK_HOME"),
             beads_home: read_path("HINDSIGHT_BEADS_HOME"),
+            conductor_home: read_path("HINDSIGHT_CONDUCTOR_HOME"),
         }
     }
 }
@@ -427,6 +437,10 @@ mod tests {
             PathBuf::from("/Users/test/.harness/reports")
         );
         assert_eq!(roots.beads, PathBuf::from("/Users/test/git"));
+        assert_eq!(
+            roots.conductor,
+            PathBuf::from("/Users/test/.local/state/conductor")
+        );
     }
 
     #[test]
@@ -480,6 +494,14 @@ mod tests {
         env.beads_home = Some(PathBuf::from("/srv/repos"));
         let roots = SourceRoots::resolve(&env).unwrap();
         assert_eq!(roots.beads, PathBuf::from("/srv/repos"));
+    }
+
+    #[test]
+    fn source_roots_honors_conductor_home_override() {
+        let mut env = env_with("/Users/test");
+        env.conductor_home = Some(PathBuf::from("~/conductor-state"));
+        let roots = SourceRoots::resolve(&env).unwrap();
+        assert_eq!(roots.conductor, PathBuf::from("/Users/test/conductor-state"));
     }
 
     #[test]

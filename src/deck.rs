@@ -550,6 +550,7 @@ mod tests {
             agy: manifest.join("tests/fixtures/agy"),
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
+            conductor: manifest.join("tests/fixtures/conductor"),
         }
     }
 

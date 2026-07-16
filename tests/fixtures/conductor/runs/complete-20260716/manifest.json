@@ -1,0 +1,15 @@
+{
+  "schema": "conductor/run@1",
+  "run_id": "complete-20260716",
+  "job": "work",
+  "target": {"repo": "/fixture/repo", "bead": "hindsight-conductor-runs"},
+  "created_at": "2026-07-16T00:00:00Z",
+  "updated_at": "2026-07-16T00:01:00Z",
+  "approved_profiles": {"profiles": ["profile-sol"]},
+  "limits": {"attempts": 2},
+  "bursar_roster_artifact": {"path": "/fixture/bursar/roster.toml", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "verifier": {"mechanical": "cargo test conductor_source", "qualitative": "review"},
+  "artifacts": [{"path": "attempts/attempt-001/verifier.json", "sha256": "d033afaaddc3344e8e64834d048db2fbe478f13ecc6b9ef68ec542a6f9adfd5a"}],
+  "lifecycle": "finished",
+  "outcome": "passed"
+}

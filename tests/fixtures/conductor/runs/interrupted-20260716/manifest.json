@@ -1,0 +1,15 @@
+{
+  "schema": "conductor/run@1",
+  "run_id": "interrupted-20260716",
+  "job": "consult",
+  "target": {"repo": "/fixture/repo", "bead": null},
+  "created_at": "2026-07-16T01:00:00Z",
+  "updated_at": "2026-07-16T01:00:30Z",
+  "approved_profiles": {"profiles": ["profile-consult"]},
+  "limits": {"attempts": 1},
+  "bursar_roster_artifact": null,
+  "verifier": {"mechanical": null, "qualitative": "review"},
+  "artifacts": [],
+  "lifecycle": "running",
+  "outcome": null
+}
