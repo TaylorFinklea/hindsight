@@ -123,6 +123,7 @@ pub struct SessionParseOptions<'a> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingCommit {
     timestamp: String,
     line_number: u64,
@@ -131,6 +132,7 @@ struct PendingCommit {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PiSessionCheckpoint {
     session_id: Option<String>,
     cwd: Option<String>,
@@ -608,6 +610,7 @@ struct ParsedObservability {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PiObservabilityCheckpoint {
     cwd: Option<String>,
     current_model: Option<String>,

@@ -6,6 +6,7 @@ use crate::recap::RecapRoots;
 use crate::sources::{agy, beads, claude_code, codex, harness_deck, pi, DiscoveryResult};
 use crate::store::Store;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::DeserializeOwned;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -232,14 +233,12 @@ fn ingest_file(
     let mut change = existing.as_ref().map_or(Change::Replay, |file| {
         change_for(file, &bytes, &fingerprint)
     });
-    if matches!(
-        source,
-        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
-    )
+    if is_stateful_source(source)
         && matches!(change, Change::Append { .. })
-        && existing
-            .as_ref()
-            .is_some_and(|file| file.parser_checkpoint.is_empty())
+        && existing.as_ref().is_some_and(|file| {
+            file.parser_checkpoint.is_empty()
+                || !checkpoint_decodes(source, &file.parser_checkpoint)
+        })
     {
         change = Change::Replay;
     }
@@ -659,8 +658,39 @@ fn shift_raw_lines(parsed: &mut ParsedSource, offset: u64) {
     }
 }
 
+fn is_stateful_source(source: Source) -> bool {
+    matches!(
+        source,
+        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
+    )
+}
+
+fn checkpoint_decodes(source: Source, checkpoint: &str) -> bool {
+    match source {
+        Source::ClaudeCode => decode_checkpoint::<claude_code::ClaudeCodeCheckpoint>(checkpoint).is_some(),
+        Source::Codex => decode_checkpoint::<codex::CodexCheckpoint>(checkpoint).is_some(),
+        Source::PiSession => decode_checkpoint::<pi::PiSessionCheckpoint>(checkpoint).is_some(),
+        Source::PiObservability => {
+            decode_checkpoint::<pi::PiObservabilityCheckpoint>(checkpoint).is_some()
+        }
+        Source::Agy => decode_checkpoint::<agy::AgyCheckpoint>(checkpoint).is_some(),
+        Source::Guardian | Source::HarnessDeck | Source::Beads => false,
+    }
+}
+
+fn decode_checkpoint<T>(checkpoint: &str) -> Option<T>
+where
+    T: DeserializeOwned + Default,
+{
+    if checkpoint.is_empty() {
+        Some(T::default())
+    } else {
+        serde_json::from_str(checkpoint).ok()
+    }
+}
+
 fn parse_claude_code(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
-    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let checkpoint = decode_checkpoint(checkpoint).expect("validated Claude Code checkpoint");
     let (parsed, checkpoint) =
         claude_code::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
@@ -670,12 +700,12 @@ fn parse_claude_code(path: &str, contents: &str, first_line: u64, checkpoint: &s
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
+        checkpoint: serde_json::to_string(&checkpoint).expect("serialize Claude Code checkpoint"),
     }
 }
 
 fn parse_codex(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
-    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let checkpoint = decode_checkpoint(checkpoint).expect("validated Codex checkpoint");
     let (parsed, checkpoint) = codex::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
@@ -684,12 +714,12 @@ fn parse_codex(path: &str, contents: &str, first_line: u64, checkpoint: &str) ->
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
+        checkpoint: serde_json::to_string(&checkpoint).expect("serialize Codex checkpoint"),
     }
 }
 
 fn parse_pi_session(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
-    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let checkpoint = decode_checkpoint(checkpoint).expect("validated pi session checkpoint");
     let (parsed, checkpoint) = pi::parse_session_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
@@ -698,7 +728,7 @@ fn parse_pi_session(path: &str, contents: &str, first_line: u64, checkpoint: &st
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
+        checkpoint: serde_json::to_string(&checkpoint).expect("serialize pi session checkpoint"),
     }
 }
 
@@ -708,7 +738,7 @@ fn parse_pi_observability(
     first_line: u64,
     checkpoint: &str,
 ) -> ParsedSource {
-    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let checkpoint = decode_checkpoint(checkpoint).expect("validated pi observability checkpoint");
     let (parsed, checkpoint) =
         pi::parse_observability_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
@@ -723,12 +753,12 @@ fn parse_pi_observability(
             .filter(|gap| gap.path == path)
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
+        checkpoint: serde_json::to_string(&checkpoint).expect("serialize pi observability checkpoint"),
     }
 }
 
 fn parse_agy(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
-    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let checkpoint = decode_checkpoint(checkpoint).expect("validated agy checkpoint");
     let (parsed, checkpoint) = agy::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
@@ -737,7 +767,7 @@ fn parse_agy(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> P
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
+        checkpoint: serde_json::to_string(&checkpoint).expect("serialize agy checkpoint"),
     }
 }
 
@@ -1052,6 +1082,237 @@ mod tests {
         assert_eq!(session_id, "incremental-session");
         assert_eq!(model, "gpt-5.6");
         assert_eq!(cwd, "/fixture/repo");
+        std::fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    struct StatefulAppendFixture {
+        label: &'static str,
+        source: Source,
+        file_name: &'static str,
+        initial: &'static str,
+        appended: &'static str,
+        expected_kind: &'static str,
+        expected_tool: &'static str,
+        expected_model: &'static str,
+        expected_cwd: &'static str,
+    }
+
+    fn roots_for_single_source(root: &Path, source: Source, source_root: PathBuf) -> RecapRoots {
+        let missing = root.join("missing");
+        let mut roots = RecapRoots {
+            claude_code: missing.clone(),
+            codex: missing.clone(),
+            pi_sessions: missing.clone(),
+            pi_observability: missing.clone(),
+            agy: missing.clone(),
+            harness_deck: missing.clone(),
+            beads: missing,
+        };
+        match source {
+            Source::ClaudeCode => roots.claude_code = source_root,
+            Source::Codex => roots.codex = source_root,
+            Source::PiSession => roots.pi_sessions = source_root,
+            Source::PiObservability => roots.pi_observability = source_root,
+            Source::Agy => roots.agy = source_root,
+            Source::Guardian | Source::HarnessDeck | Source::Beads => {
+                panic!("fixture source must have a stateful append parser")
+            }
+        }
+        roots
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn stateful_appends_replay_for_missing_or_invalid_checkpoints() {
+        let fixtures = [
+            StatefulAppendFixture {
+                label: "claude-code",
+                source: Source::ClaudeCode,
+                file_name: "session.jsonl",
+                initial: r#"{"timestamp":"2026-07-01T00:00:00Z","sessionId":"claude-checkpoint","cwd":"/fixture/claude","gitBranch":"main","message":{"model":"claude-fixture","content":[{"type":"tool_use","id":"call-1","name":"Bash","input":{"command":"printf fixture"}}]}}
+"#,
+                appended: r#"{"timestamp":"2026-07-01T00:00:01Z","sessionId":"claude-checkpoint","cwd":"/fixture/claude","gitBranch":"main","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","content":"done"}]}}
+"#,
+                expected_kind: "tool_result",
+                expected_tool: "Bash",
+                expected_model: "claude-fixture",
+                expected_cwd: "/fixture/claude",
+            },
+            StatefulAppendFixture {
+                label: "codex",
+                source: Source::Codex,
+                file_name: "rollout.jsonl",
+                initial: r#"{"timestamp":"2026-07-01T00:00:00Z","type":"session_meta","payload":{"id":"codex-checkpoint","cwd":"/fixture/codex","model_provider":"openai","git":{"branch":"main","commit_hash":"deadbeef"}}}
+{"timestamp":"2026-07-01T00:00:01Z","type":"turn_context","payload":{"model":"codex-fixture","cwd":"/fixture/codex"}}
+"#,
+                appended: r#"{"timestamp":"2026-07-01T00:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"git status --short\"}"}}
+"#,
+                expected_kind: "tool_call",
+                expected_tool: "exec_command",
+                expected_model: "codex-fixture",
+                expected_cwd: "/fixture/codex",
+            },
+            StatefulAppendFixture {
+                label: "pi-session",
+                source: Source::PiSession,
+                file_name: "session.jsonl",
+                initial: r#"{"type":"session","id":"pi-checkpoint","timestamp":"2026-07-01T00:00:00Z","cwd":"/fixture/pi-session"}
+{"type":"model_change","provider":"openai","modelId":"pi-session-fixture"}
+"#,
+                appended: r#"{"type":"message","timestamp":"2026-07-01T00:00:01Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"done"}]}}
+"#,
+                expected_kind: "tool_result",
+                expected_tool: "bash",
+                expected_model: "pi-session-fixture",
+                expected_cwd: "/fixture/pi-session",
+            },
+            StatefulAppendFixture {
+                label: "pi-observability",
+                source: Source::PiObservability,
+                file_name: "session.jsonl",
+                initial: r#"{"ts":"2026-07-01T00:00:00Z","sessionId":"pi-observability-checkpoint","event":"session_start","cwd":"/fixture/pi-observability","model":"pi-observability-fixture"}
+"#,
+                appended: r#"{"ts":"2026-07-01T00:00:01Z","sessionId":"pi-observability-checkpoint","event":"tool_call","toolName":"bash","input":{"command":"git status --short"}}
+"#,
+                expected_kind: "tool_call",
+                expected_tool: "bash",
+                expected_model: "pi-observability-fixture",
+                expected_cwd: "/fixture/pi-observability",
+            },
+            StatefulAppendFixture {
+                label: "agy",
+                source: Source::Agy,
+                file_name: "cli-20260701_000000.log",
+                initial: r#"I0701 00:00:00.000000 1 server.go:224] Creating CLI server backend: workspaceDirs=[/fixture/agy]
+I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model override to backend: label="Agy fixture model"
+"#,
+                appended: r"I0701 00:00:02.000000 1 server.go:224] RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.
+",
+                expected_kind: "quota",
+                expected_tool: "RESOURCE_EXHAUSTED",
+                expected_model: "Agy fixture model",
+                expected_cwd: "/fixture/agy",
+            },
+        ];
+
+        for (checkpoint_label, checkpoint) in [
+            ("missing", ""),
+            ("invalid", "{not-a-valid-checkpoint"),
+            ("incompatible", "{\"unexpected\":true}"),
+        ] {
+            for fixture in &fixtures {
+                let (root, mut store) = temp_store(&format!("{}-{checkpoint_label}", fixture.label));
+                let source_root = root.join(fixture.label);
+                let source_path = source_root.join(fixture.file_name);
+                std::fs::create_dir_all(&source_root).expect("create stateful source root");
+                std::fs::write(&source_path, fixture.initial).expect("write stateful context");
+                let roots = roots_for_single_source(&root, fixture.source, source_root);
+
+                run(&roots, &mut store).expect("ingest stateful context");
+                store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE source_files SET parser_checkpoint = ?1 WHERE path = ?2",
+                        params![checkpoint, source_path.display().to_string()],
+                    )
+                    .expect("replace stored checkpoint");
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&source_path)
+                    .expect("open stateful source")
+                    .write_all(fixture.appended.as_bytes())
+                    .expect("append stateful record");
+
+                let report = run(&roots, &mut store).expect("ingest stateful append");
+
+                assert_eq!(report.files_replayed, 1, "{} checkpoint={checkpoint:?}", fixture.label);
+                assert_eq!(report.files_appended, 0, "{} checkpoint={checkpoint:?}", fixture.label);
+                let appended_line = u64::try_from(fixture.initial.lines().count())
+                    .expect("fixture line count")
+                    .saturating_add(1);
+                let conn = Connection::open(store.path()).expect("open store");
+                let (tool, model, cwd): (String, String, String) = conn
+                    .query_row(
+                        "SELECT tool_name, agent_model, repo_cwd FROM events WHERE raw_path = ?1 AND raw_line = ?2 AND kind = ?3",
+                        params![
+                            source_path.display().to_string(),
+                            appended_line,
+                            fixture.expected_kind,
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("appended event retains pre-cursor context");
+                assert_eq!(tool, fixture.expected_tool, "{} checkpoint={checkpoint:?}", fixture.label);
+                assert_eq!(model, fixture.expected_model, "{} checkpoint={checkpoint:?}", fixture.label);
+                assert_eq!(cwd, fixture.expected_cwd, "{} checkpoint={checkpoint:?}", fixture.label);
+                std::fs::remove_dir_all(root).expect("remove temporary root");
+            }
+        }
+    }
+
+    #[test]
+    fn append_completion_replaces_the_previous_incomplete_record_gap() {
+        let (root, mut store) = temp_store("complete-tail");
+        let source_root = root.join("beads");
+        let interactions = source_root.join("repo/.beads/interactions.jsonl");
+        std::fs::create_dir_all(interactions.parent().expect("interactions parent"))
+            .expect("create source");
+        std::fs::write(
+            &interactions,
+            concat!(
+                "{\"kind\":\"field_change\",\"created_at\":\"2026-07-01T00:00:00Z\",\"actor\":\"a\",\"issue_id\":\"one\",\"extra\":{\"field\":\"status\",\"new_value\":\"open\"}}\n",
+                "{\"kind\":\"field_change\",\"created_at\":\"2026-07-01T00:00:01Z\",\"actor\":\"b\",\"issue_id\":\"two\",\"extra\":{\"field\":\"status\",\"new_value\":\""
+            ),
+        )
+        .expect("write incomplete final record");
+        let missing = root.join("missing");
+        let roots = RecapRoots {
+            claude_code: missing.clone(),
+            codex: missing.clone(),
+            pi_sessions: missing.clone(),
+            pi_observability: missing.clone(),
+            agy: missing.clone(),
+            harness_deck: missing,
+            beads: source_root,
+        };
+
+        run(&roots, &mut store).expect("ingest incomplete tail");
+        let conn = Connection::open(store.path()).expect("open store");
+        let initial_gap_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM coverage_gaps WHERE raw_path = ?1 AND raw_line = 2",
+                [interactions.display().to_string()],
+                |row| row.get(0),
+            )
+            .expect("count incomplete-tail gaps");
+        assert_eq!(initial_gap_count, 1, "the incomplete record is initially a gap");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&interactions)
+            .expect("open incomplete source")
+            .write_all(b"closed\"}}\n")
+            .expect("complete final record");
+        let report = run(&roots, &mut store).expect("ingest completed tail");
+
+        assert_eq!(report.files_appended, 1);
+        let conn = Connection::open(store.path()).expect("open replacement store");
+        let final_gap_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM coverage_gaps WHERE raw_path = ?1 AND raw_line = 2",
+                [interactions.display().to_string()],
+                |row| row.get(0),
+            )
+            .expect("count replaced gaps");
+        let completed_event_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE raw_path = ?1 AND raw_line = 2",
+                [interactions.display().to_string()],
+                |row| row.get(0),
+            )
+            .expect("count completed-tail events");
+        assert_eq!(final_gap_count, 0, "the stale incomplete-record gap is replaced");
+        assert_eq!(completed_event_count, 1, "the completed record is indexed at its original line");
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 }

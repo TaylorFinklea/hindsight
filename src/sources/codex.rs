@@ -58,6 +58,7 @@ pub struct CodexParseResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CodexCheckpoint {
     session_id: Option<String>,
     provider: String,

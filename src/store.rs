@@ -357,6 +357,52 @@ mod tests {
     }
 
     #[test]
+    fn version_one_store_migrates_checkpoints_without_losing_existing_rows() {
+        let root = temp_root("version-one-checkpoints");
+        let db_path = root.join("hindsight.sqlite3");
+        let conn = rusqlite::Connection::open(&db_path).expect("create version-one database");
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .expect("create version-one schema");
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .expect("set application id");
+        conn.pragma_update(None, "user_version", 1_u32)
+            .expect("set version one");
+        conn.execute(
+            "INSERT INTO source_files (source, path, fingerprint, size_bytes, mtime_unix_ms, cursor, status, updated_at) VALUES ('codex', '/raw/rollout.jsonl', 'fixture-hash', 12, NULL, 12, 'indexed', '2026-07-16T00:00:00Z')",
+            [],
+        )
+        .expect("insert version-one source row");
+        conn.execute(
+            "INSERT INTO events (id, source_file_id, ts, source, kind, session_id, parent_ref, agent_model, agent_provider, agent_harness, repo_cwd, tool_name, tool_summary_redacted, raw_path, raw_line, source_hash) VALUES ('event-version-one', 1, '2026-07-16T00:00:00Z', 'codex', 'tool_call', 'session', '', 'gpt', 'openai', 'codex', '/fixture', 'exec_command', '', '/raw/rollout.jsonl', 1, 'fixture-hash')",
+            [],
+        )
+        .expect("insert version-one event row");
+        drop(conn);
+
+        let store = Store::open(&db_path).expect("migrate version-one database");
+
+        assert_eq!(store.schema_version().expect("schema version"), 2);
+        let (path, checkpoint): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT path, parser_checkpoint FROM source_files WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read migrated source row");
+        assert_eq!(path, "/raw/rollout.jsonl");
+        assert!(checkpoint.is_empty(), "migration supplies the parser checkpoint default");
+        let event_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .expect("count migrated events");
+        assert_eq!(event_count, 1, "existing version-one rows remain intact");
+
+        drop(store);
+        fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    #[test]
     fn unsupported_newer_schema_fails_closed_without_downgrading() {
         let root = temp_root("newer-schema");
         let db_path = root.join("hindsight.sqlite3");

@@ -31,6 +31,7 @@ pub struct ClaudeCodeParseResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ClaudeCodeCheckpoint {
     tool_names: HashMap<String, String>,
     session_started: bool,

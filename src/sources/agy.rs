@@ -28,6 +28,7 @@ pub struct AgyParseResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AgyCheckpoint {
     cwd: Option<String>,
     current_model: Option<String>,
