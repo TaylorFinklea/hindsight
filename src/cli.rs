@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use crate::config::{self, Since};
-use hindsight::event::{Event, EventKind, Source};
+use hindsight::event::{redacted_tool_summary, Event, Source};
 use hindsight::gaps::GapCode;
 use hindsight::recap::RecapRoots;
 use hindsight::store::{IntegrityCheck, Store};
@@ -401,9 +401,7 @@ fn filter_source(events: Vec<Event>, source: Source) -> Vec<Event> {
 /// `run_events`) and still warns on stderr.
 fn redact_tool_input(events: &mut [Event]) {
     for event in events {
-        if event.kind != EventKind::CommitEvidence {
-            event.tool.input_summary.clear();
-        }
+        event.tool.input_summary = redacted_tool_summary(event.kind, &event.tool.input_summary);
     }
 }
 

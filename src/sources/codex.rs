@@ -28,6 +28,7 @@
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -56,9 +57,37 @@ pub struct CodexParseResult {
     pub gaps: Vec<CodexGap>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodexCheckpoint {
+    session_id: Option<String>,
+    provider: String,
+    parent_ref: String,
+    git_branch: Option<String>,
+    git_commit: Option<String>,
+    current_model: Option<String>,
+    current_cwd: Option<String>,
+    call_names: HashMap<String, String>,
+}
+
+impl Default for CodexCheckpoint {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            provider: "openai".to_string(),
+            parent_ref: String::new(),
+            git_branch: None,
+            git_commit: None,
+            current_model: None,
+            current_cwd: None,
+            call_names: HashMap::new(),
+        }
+    }
+}
+
 struct RolloutParser<'a> {
     path: &'a str,
     contents: &'a str,
+    first_line: u64,
     events: Vec<Event>,
     gaps: Vec<CodexGap>,
     session_id: Option<String>,
@@ -73,25 +102,36 @@ struct RolloutParser<'a> {
 
 impl<'a> RolloutParser<'a> {
     fn new(path: &'a str, contents: &'a str) -> Self {
+        Self::from_checkpoint(path, contents, 1, CodexCheckpoint::default())
+    }
+
+    fn from_checkpoint(
+        path: &'a str,
+        contents: &'a str,
+        first_line: u64,
+        checkpoint: CodexCheckpoint,
+    ) -> Self {
         Self {
             path,
             contents,
+            first_line,
             events: Vec::new(),
             gaps: Vec::new(),
-            session_id: None,
-            provider: "openai".to_string(),
-            parent_ref: String::new(),
-            git_branch: None,
-            git_commit: None,
-            current_model: None,
-            current_cwd: None,
-            call_names: HashMap::new(),
+            session_id: checkpoint.session_id,
+            provider: checkpoint.provider,
+            parent_ref: checkpoint.parent_ref,
+            git_branch: checkpoint.git_branch,
+            git_commit: checkpoint.git_commit,
+            current_model: checkpoint.current_model,
+            current_cwd: checkpoint.current_cwd,
+            call_names: checkpoint.call_names,
         }
     }
 
-    fn parse(mut self) -> CodexParseResult {
-        for (index, line) in self.contents.lines().enumerate() {
-            let line_number = one_based_line(index);
+    fn parse(&mut self) -> CodexParseResult {
+        let contents = self.contents;
+        for (index, line) in contents.lines().enumerate() {
+            let line_number = one_based_line(index).saturating_add(self.first_line.saturating_sub(1));
             if line.trim().is_empty() {
                 continue;
             }
@@ -123,8 +163,21 @@ impl<'a> RolloutParser<'a> {
         }
 
         CodexParseResult {
-            events: self.events,
-            gaps: self.gaps,
+            events: std::mem::take(&mut self.events),
+            gaps: std::mem::take(&mut self.gaps),
+        }
+    }
+
+    fn checkpoint(&self) -> CodexCheckpoint {
+        CodexCheckpoint {
+            session_id: self.session_id.clone(),
+            provider: self.provider.clone(),
+            parent_ref: self.parent_ref.clone(),
+            git_branch: self.git_branch.clone(),
+            git_commit: self.git_commit.clone(),
+            current_model: self.current_model.clone(),
+            current_cwd: self.current_cwd.clone(),
+            call_names: self.call_names.clone(),
         }
     }
 
@@ -431,7 +484,19 @@ impl<'a> RolloutParser<'a> {
 /// Parse one Codex rollout transcript string.
 #[must_use]
 pub fn parse_str(path: &str, contents: &str) -> CodexParseResult {
-    RolloutParser::new(path, contents).parse()
+    let mut parser = RolloutParser::new(path, contents);
+    parser.parse()
+}
+
+pub(crate) fn parse_incremental(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: CodexCheckpoint,
+) -> (CodexParseResult, CodexCheckpoint) {
+    let mut parser = RolloutParser::from_checkpoint(path, contents, first_line, checkpoint);
+    let parsed = parser.parse();
+    (parsed, parser.checkpoint())
 }
 
 /// Discover Codex rollout JSONL files below a sessions root (recursive).

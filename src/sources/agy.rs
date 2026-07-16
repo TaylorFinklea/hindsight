@@ -2,6 +2,7 @@
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,9 +27,16 @@ pub struct AgyParseResult {
     pub gaps: Vec<AgyGap>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct AgyCheckpoint {
+    cwd: Option<String>,
+    current_model: Option<String>,
+}
+
 struct AgyParser<'a> {
     path: &'a str,
     contents: &'a str,
+    first_line: u64,
     session_id: String,
     filename_date: Option<FilenameDate<'a>>,
     events: Vec<Event>,
@@ -53,21 +61,32 @@ struct GlogPrefix<'a> {
 
 impl<'a> AgyParser<'a> {
     fn new(path: &'a str, contents: &'a str) -> Self {
+        Self::from_checkpoint(path, contents, 1, AgyCheckpoint::default())
+    }
+
+    fn from_checkpoint(
+        path: &'a str,
+        contents: &'a str,
+        first_line: u64,
+        checkpoint: AgyCheckpoint,
+    ) -> Self {
         Self {
             path,
             contents,
+            first_line,
             session_id: session_id_from_path(path),
             filename_date: filename_date(path),
             events: Vec::new(),
             gaps: Vec::new(),
-            cwd: None,
-            current_model: None,
+            cwd: checkpoint.cwd,
+            current_model: checkpoint.current_model,
         }
     }
 
-    fn parse(mut self) -> AgyParseResult {
-        for (index, line) in self.contents.lines().enumerate() {
-            let line_number = one_based_line(index);
+    fn parse(&mut self) -> AgyParseResult {
+        let contents = self.contents;
+        for (index, line) in contents.lines().enumerate() {
+            let line_number = one_based_line(index).saturating_add(self.first_line.saturating_sub(1));
             if line.trim().is_empty() {
                 continue;
             }
@@ -90,8 +109,15 @@ impl<'a> AgyParser<'a> {
         }
 
         AgyParseResult {
-            events: self.events,
-            gaps: self.gaps,
+            events: std::mem::take(&mut self.events),
+            gaps: std::mem::take(&mut self.gaps),
+        }
+    }
+
+    fn checkpoint(&self) -> AgyCheckpoint {
+        AgyCheckpoint {
+            cwd: self.cwd.clone(),
+            current_model: self.current_model.clone(),
         }
     }
 
@@ -212,7 +238,19 @@ impl<'a> AgyParser<'a> {
 /// Parse one agy glog string.
 #[must_use]
 pub fn parse_str(path: &str, contents: &str) -> AgyParseResult {
-    AgyParser::new(path, contents).parse()
+    let mut parser = AgyParser::new(path, contents);
+    parser.parse()
+}
+
+pub(crate) fn parse_incremental(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: AgyCheckpoint,
+) -> (AgyParseResult, AgyCheckpoint) {
+    let mut parser = AgyParser::from_checkpoint(path, contents, first_line, checkpoint);
+    let parsed = parser.parse();
+    (parsed, parser.checkpoint())
 }
 
 /// Discover agy CLI glog files below a log root (recursive).

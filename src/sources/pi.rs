@@ -81,6 +81,7 @@
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
 use crate::sources::guardian::{self, GuardianContext};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -121,6 +122,7 @@ pub struct SessionParseOptions<'a> {
     pub commit_message_base: Option<&'a Path>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingCommit {
     timestamp: String,
     line_number: u64,
@@ -128,9 +130,19 @@ struct PendingCommit {
     usage: Usage,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PiSessionCheckpoint {
+    session_id: Option<String>,
+    cwd: Option<String>,
+    current_provider: Option<String>,
+    current_model: Option<String>,
+    pending_commits: HashMap<String, PendingCommit>,
+}
+
 struct SessionParser<'a> {
     path: &'a str,
     contents: &'a str,
+    first_line: u64,
     options: SessionParseOptions<'a>,
     events: Vec<Event>,
     gaps: Vec<PiGap>,
@@ -143,23 +155,35 @@ struct SessionParser<'a> {
 
 impl<'a> SessionParser<'a> {
     fn new(path: &'a str, contents: &'a str, options: SessionParseOptions<'a>) -> Self {
+        Self::from_checkpoint(path, contents, 1, options, PiSessionCheckpoint::default())
+    }
+
+    fn from_checkpoint(
+        path: &'a str,
+        contents: &'a str,
+        first_line: u64,
+        options: SessionParseOptions<'a>,
+        checkpoint: PiSessionCheckpoint,
+    ) -> Self {
         Self {
             path,
             contents,
+            first_line,
             options,
             events: Vec::new(),
             gaps: Vec::new(),
-            session_id: None,
-            cwd: None,
-            current_provider: None,
-            current_model: None,
-            pending_commits: HashMap::new(),
+            session_id: checkpoint.session_id,
+            cwd: checkpoint.cwd,
+            current_provider: checkpoint.current_provider,
+            current_model: checkpoint.current_model,
+            pending_commits: checkpoint.pending_commits,
         }
     }
 
-    fn parse(mut self) -> PiSessionParseResult {
-        for (index, line) in self.contents.lines().enumerate() {
-            let line_number = one_based_line(index);
+    fn parse(&mut self) -> PiSessionParseResult {
+        let contents = self.contents;
+        for (index, line) in contents.lines().enumerate() {
+            let line_number = one_based_line(index).saturating_add(self.first_line.saturating_sub(1));
             if line.trim().is_empty() {
                 continue;
             }
@@ -185,8 +209,18 @@ impl<'a> SessionParser<'a> {
         }
 
         PiSessionParseResult {
-            events: self.events,
-            gaps: self.gaps,
+            events: std::mem::take(&mut self.events),
+            gaps: std::mem::take(&mut self.gaps),
+        }
+    }
+
+    fn checkpoint(&self) -> PiSessionCheckpoint {
+        PiSessionCheckpoint {
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            current_provider: self.current_provider.clone(),
+            current_model: self.current_model.clone(),
+            pending_commits: self.pending_commits.clone(),
         }
     }
 
@@ -489,7 +523,25 @@ pub fn parse_session(
     contents: &str,
     options: SessionParseOptions<'_>,
 ) -> PiSessionParseResult {
-    SessionParser::new(path, contents, options).parse()
+    let mut parser = SessionParser::new(path, contents, options);
+    parser.parse()
+}
+
+pub(crate) fn parse_session_incremental(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: PiSessionCheckpoint,
+) -> (PiSessionParseResult, PiSessionCheckpoint) {
+    let mut parser = SessionParser::from_checkpoint(
+        path,
+        contents,
+        first_line,
+        SessionParseOptions::default(),
+        checkpoint,
+    );
+    let parsed = parser.parse();
+    (parsed, parser.checkpoint())
 }
 
 fn usage_from_pi_message(message: &Value) -> Usage {
@@ -555,9 +607,19 @@ struct ParsedObservability {
     session_file_line: u64,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PiObservabilityCheckpoint {
+    cwd: Option<String>,
+    current_model: Option<String>,
+    current_provider: Option<String>,
+    session_file: Option<String>,
+    session_file_line: u64,
+}
+
 struct ObservabilityParser<'a> {
     path: &'a str,
     contents: &'a str,
+    first_line: u64,
     events: Vec<Event>,
     gaps: Vec<PiGap>,
     cwd: Option<String>,
@@ -569,22 +631,33 @@ struct ObservabilityParser<'a> {
 
 impl<'a> ObservabilityParser<'a> {
     fn new(path: &'a str, contents: &'a str) -> Self {
+        Self::from_checkpoint(path, contents, 1, PiObservabilityCheckpoint::default())
+    }
+
+    fn from_checkpoint(
+        path: &'a str,
+        contents: &'a str,
+        first_line: u64,
+        checkpoint: PiObservabilityCheckpoint,
+    ) -> Self {
         Self {
             path,
             contents,
+            first_line,
             events: Vec::new(),
             gaps: Vec::new(),
-            cwd: None,
-            current_model: None,
-            current_provider: None,
-            session_file: None,
-            session_file_line: 0,
+            cwd: checkpoint.cwd,
+            current_model: checkpoint.current_model,
+            current_provider: checkpoint.current_provider,
+            session_file: checkpoint.session_file,
+            session_file_line: checkpoint.session_file_line,
         }
     }
 
-    fn parse(mut self) -> ParsedObservability {
-        for (index, line) in self.contents.lines().enumerate() {
-            let line_number = one_based_line(index);
+    fn parse(&mut self) -> ParsedObservability {
+        let contents = self.contents;
+        for (index, line) in contents.lines().enumerate() {
+            let line_number = one_based_line(index).saturating_add(self.first_line.saturating_sub(1));
             if line.trim().is_empty() {
                 continue;
             }
@@ -614,9 +687,19 @@ impl<'a> ObservabilityParser<'a> {
         }
 
         ParsedObservability {
-            events: self.events,
-            gaps: self.gaps,
-            session_file: self.session_file,
+            events: std::mem::take(&mut self.events),
+            gaps: std::mem::take(&mut self.gaps),
+            session_file: self.session_file.clone(),
+            session_file_line: self.session_file_line,
+        }
+    }
+
+    fn checkpoint(&self) -> PiObservabilityCheckpoint {
+        PiObservabilityCheckpoint {
+            cwd: self.cwd.clone(),
+            current_model: self.current_model.clone(),
+            current_provider: self.current_provider.clone(),
+            session_file: self.session_file.clone(),
             session_file_line: self.session_file_line,
         }
     }
@@ -851,7 +934,8 @@ pub fn parse_observability(
     contents: &str,
     options: ObservabilityParseOptions<'_>,
 ) -> PiObservabilityParseResult {
-    let parsed = ObservabilityParser::new(path, contents).parse();
+    let mut parser = ObservabilityParser::new(path, contents);
+    let parsed = parser.parse();
     let mut result = PiObservabilityParseResult {
         events: parsed.events,
         gaps: parsed.gaps,
@@ -883,6 +967,23 @@ pub fn parse_observability(
     }
 
     result
+}
+
+pub(crate) fn parse_observability_incremental(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: PiObservabilityCheckpoint,
+) -> (PiObservabilityParseResult, PiObservabilityCheckpoint) {
+    let mut parser = ObservabilityParser::from_checkpoint(path, contents, first_line, checkpoint);
+    let parsed = parser.parse();
+    (
+        PiObservabilityParseResult {
+            events: parsed.events,
+            gaps: parsed.gaps,
+        },
+        parser.checkpoint(),
+    )
 }
 
 /// Discover pi session JSONL files below a sessions root (recursive).

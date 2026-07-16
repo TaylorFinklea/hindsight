@@ -2,6 +2,7 @@
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -27,6 +28,13 @@ pub struct ClaudeCodeParseResult {
     pub events: Vec<Event>,
     /// Non-fatal gaps emitted for malformed records, unresolved joins, or unreadable commit files.
     pub gaps: Vec<ClaudeCodeGap>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ClaudeCodeCheckpoint {
+    tool_names: HashMap<String, String>,
+    session_started: bool,
+    current_model: Option<String>,
 }
 
 /// One transcript payload for the pure parser core.
@@ -64,6 +72,7 @@ struct ParsedTranscript {
 struct TranscriptParser<'a> {
     path: &'a str,
     contents: &'a str,
+    first_line: u64,
     parent_ref: String,
     options: ParseOptions<'a>,
     events: Vec<Event>,
@@ -81,23 +90,43 @@ impl<'a> TranscriptParser<'a> {
         parent_ref: String,
         options: ParseOptions<'a>,
     ) -> Self {
+        Self::from_checkpoint(
+            path,
+            contents,
+            1,
+            parent_ref,
+            options,
+            ClaudeCodeCheckpoint::default(),
+        )
+    }
+
+    fn from_checkpoint(
+        path: &'a str,
+        contents: &'a str,
+        first_line: u64,
+        parent_ref: String,
+        options: ParseOptions<'a>,
+        checkpoint: ClaudeCodeCheckpoint,
+    ) -> Self {
         Self {
             path,
             contents,
+            first_line,
             parent_ref,
             options,
             events: Vec::new(),
             gaps: Vec::new(),
-            tool_names: HashMap::new(),
+            tool_names: checkpoint.tool_names,
             parent_tool_use_ids: HashSet::new(),
-            session_started: false,
-            current_model: None,
+            session_started: checkpoint.session_started,
+            current_model: checkpoint.current_model,
         }
     }
 
-    fn parse(mut self) -> ParsedTranscript {
-        for (index, line) in self.contents.lines().enumerate() {
-            let line_number = one_based_line(index);
+    fn parse(&mut self) -> ParsedTranscript {
+        let contents = self.contents;
+        for (index, line) in contents.lines().enumerate() {
+            let line_number = one_based_line(index).saturating_add(self.first_line.saturating_sub(1));
             if line.trim().is_empty() {
                 continue;
             }
@@ -129,9 +158,17 @@ impl<'a> TranscriptParser<'a> {
         }
 
         ParsedTranscript {
-            events: self.events,
-            gaps: self.gaps,
-            parent_tool_use_ids: self.parent_tool_use_ids,
+            events: std::mem::take(&mut self.events),
+            gaps: std::mem::take(&mut self.gaps),
+            parent_tool_use_ids: std::mem::take(&mut self.parent_tool_use_ids),
+        }
+    }
+
+    fn checkpoint(&self) -> ClaudeCodeCheckpoint {
+        ClaudeCodeCheckpoint {
+            tool_names: self.tool_names.clone(),
+            session_started: self.session_started,
+            current_model: self.current_model.clone(),
         }
     }
 
@@ -366,6 +403,30 @@ pub fn parse_str(path: &str, contents: &str) -> ClaudeCodeParseResult {
             meta_contents: None,
         }],
         ParseOptions::default(),
+    )
+}
+
+pub(crate) fn parse_incremental(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: ClaudeCodeCheckpoint,
+) -> (ClaudeCodeParseResult, ClaudeCodeCheckpoint) {
+    let mut parser = TranscriptParser::from_checkpoint(
+        path,
+        contents,
+        first_line,
+        String::new(),
+        ParseOptions::default(),
+        checkpoint,
+    );
+    let parsed = parser.parse();
+    (
+        ClaudeCodeParseResult {
+            events: parsed.events,
+            gaps: parsed.gaps,
+        },
+        parser.checkpoint(),
     )
 }
 

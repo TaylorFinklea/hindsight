@@ -103,6 +103,20 @@ pub struct Tool {
     pub input_summary: String,
 }
 
+/// Return the safe-to-persist form of a tool input summary.
+///
+/// Commit evidence is already public through `git log` and remains available
+/// for provenance correlation. Every other event kind defaults to an empty
+/// summary because it may carry commands, prompts, or file contents.
+#[must_use]
+pub fn redacted_tool_summary(kind: EventKind, input_summary: &str) -> String {
+    if kind == EventKind::CommitEvidence {
+        input_summary.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Token / cost accounting.
 ///
 /// `input_tokens` and `output_tokens` default to `0` per the shared model

@@ -1,6 +1,6 @@
 //! Incremental ingestion of the wired Hindsight sources into the derived store.
 
-use crate::event::{Event, Source};
+use crate::event::{redacted_tool_summary, Event, Source};
 use crate::gaps::{self, GapCode, GapNote};
 use crate::recap::RecapRoots;
 use crate::sources::{agy, beads, claude_code, codex, harness_deck, pi, DiscoveryResult};
@@ -132,6 +132,7 @@ pub fn ingest(roots: &RecapRoots, store: &mut Store) -> Result<IngestReport, Ing
 struct ParsedSource {
     events: Vec<Event>,
     gaps: Vec<(String, u64, String)>,
+    checkpoint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -140,12 +141,13 @@ struct ExistingFile {
     fingerprint: String,
     size_bytes: u64,
     cursor: u64,
+    parser_checkpoint: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
     Unchanged,
-    Append { line: u64 },
+    Append { cursor: u64, line: u64 },
     Replay,
 }
 
@@ -154,7 +156,7 @@ fn ingest_source(
     root: &Path,
     source: Source,
     discover: fn(&Path) -> io::Result<DiscoveryResult>,
-    parse: fn(&str, &str) -> ParsedSource,
+    parse: fn(&str, &str, u64, &str) -> ParsedSource,
     observed_at: &str,
     report: &mut IngestReport,
 ) -> Result<(), IngestError> {
@@ -204,11 +206,12 @@ fn ingest_source(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn ingest_file(
     store: &mut Store,
     source: Source,
     path: &Path,
-    parse: fn(&str, &str) -> ParsedSource,
+    parse: fn(&str, &str, u64, &str) -> ParsedSource,
     observed_at: &str,
     report: &mut IngestReport,
 ) -> Result<(), IngestError> {
@@ -226,9 +229,23 @@ fn ingest_file(
         .and_then(|metadata| metadata.modified().ok())
         .and_then(unix_millis);
     let existing = existing_file(store.connection_mut(), &display_path)?;
-    let change = existing.as_ref().map_or(Change::Replay, |file| {
+    let mut change = existing.as_ref().map_or(Change::Replay, |file| {
         change_for(file, &bytes, &fingerprint)
     });
+    if matches!(
+        source,
+        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
+    )
+        && matches!(change, Change::Append { .. })
+        && existing
+            .as_ref()
+            .is_some_and(|file| file.parser_checkpoint.is_empty())
+    {
+        change = Change::Replay;
+    }
+    if source == Source::HarnessDeck && matches!(change, Change::Append { .. }) {
+        change = Change::Replay;
+    }
     if change == Change::Unchanged {
         update_source_metadata(
             store.connection_mut(),
@@ -236,38 +253,83 @@ fn ingest_file(
             &fingerprint,
             bytes.len() as u64,
             mtime,
-            bytes.len() as u64,
+            existing.as_ref().expect("unchanged source").cursor,
             observed_at,
             "indexed",
         )?;
         return Ok(());
     }
 
-    let contents = String::from_utf8_lossy(&bytes);
-    let mut parsed = parse(&display_path, &contents);
-    let replay_line = match change {
-        Change::Append { line } => line,
-        Change::Replay => 1,
+    let (parse_bytes, replay_line, checkpoint) = match change {
+        Change::Append { cursor, line } => {
+            let cursor = usize::try_from(cursor)
+                .map_err(|_| IngestError::new(format!("stored cursor is too large for {display_path}")))?;
+            (
+                &bytes[cursor..],
+                line,
+                existing
+                    .as_ref()
+                    .expect("appended source")
+                    .parser_checkpoint
+                    .as_str(),
+            )
+        }
+        Change::Replay => (bytes.as_slice(), 1, ""),
         Change::Unchanged => unreachable!(),
     };
-    parsed
-        .events
-        .retain(|event| event.raw_ref.line >= replay_line);
-    parsed.gaps.retain(|(_, line, _)| *line >= replay_line);
-    for line in invalid_utf8_lines(&bytes) {
-        if line >= replay_line {
-            parsed
-                .gaps
-                .retain(|(gap_path, gap_line, _)| gap_path != &display_path || *gap_line != line);
-            parsed.gaps.push((
-                display_path.clone(),
-                line,
-                "invalid UTF-8 in source record".to_string(),
-            ));
-            parsed
-                .events
-                .retain(|event| event.raw_ref.path != display_path || event.raw_ref.line != line);
-        }
+    let contents = String::from_utf8_lossy(parse_bytes);
+    let mut parsed = parse(&display_path, &contents, replay_line, checkpoint);
+    if !matches!(
+        source,
+        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
+    ) && replay_line > 1
+    {
+        shift_raw_lines(&mut parsed, replay_line.saturating_sub(1));
+    }
+    for line in invalid_utf8_lines(parse_bytes, replay_line) {
+        parsed
+            .gaps
+            .retain(|(gap_path, gap_line, _)| gap_path != &display_path || *gap_line != line);
+        parsed.gaps.push((
+            display_path.clone(),
+            line,
+            "invalid UTF-8 in source record".to_string(),
+        ));
+        parsed
+            .events
+            .retain(|event| event.raw_ref.path != display_path || event.raw_ref.line != line);
+    }
+    let cursor = complete_record_cursor(&bytes);
+    if cursor < bytes.len() as u64 {
+        let (checkpoint_bytes, checkpoint_line, checkpoint_state) = match change {
+            Change::Append {
+                cursor: previous, ..
+            } => {
+                let previous = usize::try_from(previous).map_err(|_| {
+                    IngestError::new(format!("stored cursor is too large for {display_path}"))
+                })?;
+                let cursor = usize::try_from(cursor).map_err(|_| {
+                    IngestError::new(format!("record cursor is too large for {display_path}"))
+                })?;
+                (&bytes[previous..cursor], replay_line, checkpoint)
+            }
+            Change::Replay => (
+                &bytes[..usize::try_from(cursor).map_err(|_| {
+                    IngestError::new(format!("record cursor is too large for {display_path}"))
+                })?],
+                1,
+                "",
+            ),
+            Change::Unchanged => unreachable!(),
+        };
+        let checkpoint_contents = String::from_utf8_lossy(checkpoint_bytes);
+        parsed.checkpoint = parse(
+            &display_path,
+            &checkpoint_contents,
+            checkpoint_line,
+            checkpoint_state,
+        )
+        .checkpoint;
     }
     let (events_written, gaps_written) = persist_file(
         store.connection_mut(),
@@ -276,6 +338,7 @@ fn ingest_file(
         existing,
         &fingerprint,
         bytes.len() as u64,
+        cursor,
         mtime,
         change,
         replay_line,
@@ -302,9 +365,10 @@ fn change_for(existing: &ExistingFile, bytes: &[u8], fingerprint: &str) -> Chang
         && usize::try_from(existing.size_bytes)
             .ok()
             .and_then(|end| bytes.get(..end))
-            .is_some_and(|prefix| hash_bytes(prefix) == existing.fingerprint)
+        .is_some_and(|prefix| hash_bytes(prefix) == existing.fingerprint)
     {
         return Change::Append {
+            cursor: existing.cursor,
             line: line_at_offset(bytes, existing.cursor),
         };
     }
@@ -326,9 +390,17 @@ fn line_at_offset(bytes: &[u8], offset: u64) -> u64 {
     }
 }
 
-fn invalid_utf8_lines(bytes: &[u8]) -> Vec<u64> {
+fn complete_record_cursor(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .and_then(|position| u64::try_from(position.saturating_add(1)).ok())
+        .unwrap_or_default()
+}
+
+fn invalid_utf8_lines(bytes: &[u8], first_line: u64) -> Vec<u64> {
     let mut lines = Vec::new();
-    let mut line: u64 = 1;
+    let mut line = first_line;
     for record in bytes.split_inclusive(|byte| *byte == b'\n') {
         let body = record.strip_suffix(b"\n").unwrap_or(record);
         if std::str::from_utf8(body).is_err() {
@@ -341,7 +413,7 @@ fn invalid_utf8_lines(bytes: &[u8]) -> Vec<u64> {
 
 fn existing_file(conn: &Connection, path: &str) -> Result<Option<ExistingFile>, IngestError> {
     conn.query_row(
-        "SELECT id, fingerprint, size_bytes, cursor FROM source_files WHERE path = ?1",
+        "SELECT id, fingerprint, size_bytes, cursor, parser_checkpoint FROM source_files WHERE path = ?1",
         [path],
         |row| {
             Ok(ExistingFile {
@@ -349,6 +421,7 @@ fn existing_file(conn: &Connection, path: &str) -> Result<Option<ExistingFile>, 
                 fingerprint: row.get(1)?,
                 size_bytes: u64::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or_default(),
                 cursor: u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or_default(),
+                parser_checkpoint: row.get(4)?,
             })
         },
     )
@@ -364,6 +437,7 @@ fn persist_file(
     existing: Option<ExistingFile>,
     fingerprint: &str,
     size_bytes: u64,
+    cursor: u64,
     mtime: Option<i64>,
     change: Change,
     replay_line: u64,
@@ -377,7 +451,7 @@ fn persist_file(
         existing.id
     } else {
         transaction.execute(
-            "INSERT INTO source_files (source, path, fingerprint, size_bytes, mtime_unix_ms, cursor, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'pending', ?6)",
+            "INSERT INTO source_files (source, path, fingerprint, size_bytes, mtime_unix_ms, cursor, parser_checkpoint, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, '', 'pending', ?6)",
             params![source_label(source), path, fingerprint, checked_i64(size_bytes), mtime, observed_at],
         ).map_err(|err| IngestError::new(format!("insert source state {path}: {err}")))?;
         transaction.last_insert_rowid()
@@ -429,8 +503,8 @@ fn persist_file(
         )?);
     }
     transaction.execute(
-        "UPDATE source_files SET source = ?1, fingerprint = ?2, size_bytes = ?3, mtime_unix_ms = ?4, cursor = ?5, status = 'indexed', updated_at = ?6 WHERE id = ?7",
-        params![source_label(source), fingerprint, checked_i64(size_bytes), mtime, checked_i64(size_bytes), observed_at, source_id],
+        "UPDATE source_files SET source = ?1, fingerprint = ?2, size_bytes = ?3, mtime_unix_ms = ?4, cursor = ?5, parser_checkpoint = ?6, status = 'indexed', updated_at = ?7 WHERE id = ?8",
+        params![source_label(source), fingerprint, checked_i64(size_bytes), mtime, checked_i64(cursor), parsed.checkpoint, observed_at, source_id],
     ).map_err(|err| IngestError::new(format!("update source state {path}: {err}")))?;
     transaction
         .commit()
@@ -503,6 +577,7 @@ fn insert_event(
     source_hash: &str,
 ) -> Result<bool, IngestError> {
     let id = event_id(event);
+    let redacted_summary = redacted_tool_summary(event.kind, &event.tool.input_summary);
     let kind = serde_json::to_string(&event.kind)
         .map_err(|err| IngestError::new(format!("serialize event kind: {err}")))?;
     let changed = transaction.execute(
@@ -523,7 +598,7 @@ fn insert_event(
             event.repo.git_branch,
             event.repo.git_commit,
             event.tool.name,
-            event.tool.input_summary,
+            redacted_summary,
             checked_i64(event.usage.input_tokens),
             checked_i64(event.usage.output_tokens),
             event.usage.cost_usd,
@@ -575,8 +650,19 @@ fn clear_unscoped_gaps(store: &mut Store) -> Result<(), IngestError> {
     Ok(())
 }
 
-fn parse_claude_code(path: &str, contents: &str) -> ParsedSource {
-    let parsed = claude_code::parse_str(path, contents);
+fn shift_raw_lines(parsed: &mut ParsedSource, offset: u64) {
+    for event in &mut parsed.events {
+        event.raw_ref.line = event.raw_ref.line.saturating_add(offset);
+    }
+    for (_, line, _) in &mut parsed.gaps {
+        *line = line.saturating_add(offset);
+    }
+}
+
+fn parse_claude_code(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
+    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let (parsed, checkpoint) =
+        claude_code::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
         gaps: parsed
@@ -584,11 +670,13 @@ fn parse_claude_code(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
     }
 }
 
-fn parse_codex(path: &str, contents: &str) -> ParsedSource {
-    let parsed = codex::parse_str(path, contents);
+fn parse_codex(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
+    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let (parsed, checkpoint) = codex::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
         gaps: parsed
@@ -596,11 +684,13 @@ fn parse_codex(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
     }
 }
 
-fn parse_pi_session(path: &str, contents: &str) -> ParsedSource {
-    let parsed = pi::parse_session_str(path, contents);
+fn parse_pi_session(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
+    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let (parsed, checkpoint) = pi::parse_session_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
         gaps: parsed
@@ -608,11 +698,19 @@ fn parse_pi_session(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
     }
 }
 
-fn parse_pi_observability(path: &str, contents: &str) -> ParsedSource {
-    let parsed = pi::parse_observability_str(path, contents);
+fn parse_pi_observability(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: &str,
+) -> ParsedSource {
+    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let (parsed, checkpoint) =
+        pi::parse_observability_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed
             .events
@@ -625,11 +723,13 @@ fn parse_pi_observability(path: &str, contents: &str) -> ParsedSource {
             .filter(|gap| gap.path == path)
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
     }
 }
 
-fn parse_agy(path: &str, contents: &str) -> ParsedSource {
-    let parsed = agy::parse_str(path, contents);
+fn parse_agy(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
+    let checkpoint = serde_json::from_str(checkpoint).unwrap_or_default();
+    let (parsed, checkpoint) = agy::parse_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
         gaps: parsed
@@ -637,10 +737,16 @@ fn parse_agy(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: serde_json::to_string(&checkpoint).unwrap_or_default(),
     }
 }
 
-fn parse_harness_deck(path: &str, contents: &str) -> ParsedSource {
+fn parse_harness_deck(
+    path: &str,
+    contents: &str,
+    _first_line: u64,
+    _checkpoint: &str,
+) -> ParsedSource {
     let parsed = harness_deck::parse_str(path, contents);
     ParsedSource {
         events: parsed.events,
@@ -649,10 +755,11 @@ fn parse_harness_deck(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: String::new(),
     }
 }
 
-fn parse_beads(path: &str, contents: &str) -> ParsedSource {
+fn parse_beads(path: &str, contents: &str, _first_line: u64, _checkpoint: &str) -> ParsedSource {
     let parsed = beads::parse_str(path, contents);
     ParsedSource {
         events: parsed.events,
@@ -661,6 +768,7 @@ fn parse_beads(path: &str, contents: &str) -> ParsedSource {
             .into_iter()
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
+        checkpoint: String::new(),
     }
 }
 
@@ -839,6 +947,111 @@ mod tests {
         let report = run(&roots, &mut store).expect("replacement ingest");
         assert_eq!(counts(&store).1, initial);
         assert_eq!(report.files_replayed, 1);
+
+        let same_size_replacement = b"{\"kind\":\"field_change\",\"created_at\":\"2026-07-01T00:00:02Z\",\"actor\":\"c\",\"issue_id\":\"two\",\"extra\":{\"field\":\"status\",\"new_value\":\"closed\"}}\n";
+        assert_eq!(same_size_replacement.len(), second.len());
+        std::fs::write(&interactions, same_size_replacement).expect("replace same-size source");
+        let report = run(&roots, &mut store).expect("same-size replacement ingest");
+        assert_eq!(report.files_replayed, 1);
+        let conn = Connection::open(store.path()).expect("open store");
+        let actor: String = conn
+            .query_row("SELECT agent_model FROM events", [], |row| row.get(0))
+            .expect("replacement event");
+        assert_eq!(actor, "c");
+        std::fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    #[test]
+    fn persisted_summaries_clear_generic_secrets_but_keep_commit_evidence() {
+        let (root, mut store) = temp_store("redaction");
+        let source_root = root.join("beads");
+        let interactions = source_root.join("repo/.beads/interactions.jsonl");
+        std::fs::create_dir_all(interactions.parent().expect("interactions parent"))
+            .expect("create source");
+        std::fs::write(
+            &interactions,
+            b"{\"kind\":\"field_change\",\"created_at\":\"2026-07-01T00:00:00Z\",\"actor\":\"a\",\"issue_id\":\"one\",\"extra\":{\"field\":\"status\",\"new_value\":\"open\",\"reason\":\"OPENAI_API_KEY=fixture-secret\"}}\n",
+        )
+        .expect("write secret-bearing record");
+        let fixture_roots = fixture_roots();
+        let roots = RecapRoots {
+            claude_code: fixture_roots.claude_code,
+            codex: fixture_roots.codex,
+            pi_sessions: fixture_roots.pi_sessions,
+            pi_observability: fixture_roots.pi_observability,
+            agy: fixture_roots.agy,
+            harness_deck: fixture_roots.harness_deck,
+            beads: source_root,
+        };
+
+        run(&roots, &mut store).expect("ingest fixtures");
+
+        let conn = Connection::open(store.path()).expect("open store");
+        let leaked_generic: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind != 'commit_evidence' AND tool_summary_redacted LIKE '%fixture-secret%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count leaked generic summary");
+        let retained_commits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'commit_evidence' AND tool_summary_redacted != ''",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count retained commit summaries");
+        assert_eq!(leaked_generic, 0, "generic tool input must be redacted at rest");
+        assert!(retained_commits > 0, "commit evidence must remain available");
+        std::fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    #[test]
+    fn codex_append_uses_checkpointed_context_before_the_cursor() {
+        let (root, mut store) = temp_store("codex-checkpoint");
+        let source_root = root.join("codex");
+        let rollout = source_root.join("rollout.jsonl");
+        std::fs::create_dir_all(&source_root).expect("create source");
+        std::fs::write(
+            &rollout,
+            concat!(
+                "{\"timestamp\":\"2026-07-01T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"incremental-session\",\"cwd\":\"/fixture/repo\",\"model_provider\":\"openai\",\"git\":{\"branch\":\"main\",\"commit_hash\":\"deadbeef\"}}}\n",
+                "{\"timestamp\":\"2026-07-01T00:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.6\",\"cwd\":\"/fixture/repo\"}}\n"
+            ),
+        )
+        .expect("write context records");
+        let missing = root.join("missing");
+        let roots = RecapRoots {
+            claude_code: missing.clone(),
+            codex: source_root,
+            pi_sessions: missing.clone(),
+            pi_observability: missing.clone(),
+            agy: missing.clone(),
+            harness_deck: missing.clone(),
+            beads: missing,
+        };
+        run(&roots, &mut store).expect("initial ingest");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .expect("open rollout")
+            .write_all(b"{\"timestamp\":\"2026-07-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"git status --short\\\"}\"}}\n")
+            .expect("append call");
+
+        let report = run(&roots, &mut store).expect("append ingest");
+
+        let conn = Connection::open(store.path()).expect("open store");
+        let (session_id, model, cwd): (String, String, String) = conn
+            .query_row(
+                "SELECT session_id, agent_model, repo_cwd FROM events WHERE raw_path = ?1 AND raw_line = 3 AND kind = 'tool_call'",
+                [rollout.display().to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("appended tool call");
+        assert_eq!(report.files_appended, 1);
+        assert_eq!(session_id, "incremental-session");
+        assert_eq!(model, "gpt-5.6");
+        assert_eq!(cwd, "/fixture/repo");
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 }
