@@ -343,23 +343,7 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         redact_tool_input(&mut events);
     }
 
-    report_event_gaps(&gaps);
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    match write_events(&events, &mut out) {
-        EventsWriteOutcome::Done | EventsWriteOutcome::BrokenPipe => {
-            if gaps.is_empty() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        EventsWriteOutcome::Failed(msg) => {
-            eprintln!("events: {msg}");
-            ExitCode::from(2)
-        }
-    }
+    write_event_stream(&events, &gaps)
 }
 
 /// Surface every dynamic coverage gap without contaminating the event JSONL
@@ -374,11 +358,31 @@ fn report_event_gaps(gaps: &[GapNote]) {
         gaps.len()
     );
     for gap in gaps {
-        let source = gap.source.map(source_label).unwrap_or("global");
+        let source = gap.source.map_or("global", source_label);
         eprintln!(
             "events: gap code={:?} source={source}: {}",
             gap.code, gap.detail
         );
+    }
+}
+
+fn write_event_stream(events: &[Event], gaps: &[GapNote]) -> ExitCode {
+    report_event_gaps(gaps);
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    match write_events(events, &mut out) {
+        EventsWriteOutcome::Done | EventsWriteOutcome::BrokenPipe => {
+            if gaps.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        EventsWriteOutcome::Failed(msg) => {
+            eprintln!("events: {msg}");
+            ExitCode::from(2)
+        }
     }
 }
 
