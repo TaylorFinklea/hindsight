@@ -18,6 +18,7 @@ use hindsight::event::{redacted_tool_summary, Event, Source};
 use hindsight::gaps::{source_label, GapCode, GapNote};
 use hindsight::recap::RecapRoots;
 use hindsight::store::{IntegrityCheck, Store};
+use sha2::{Digest, Sha256};
 
 const USAGE: &str = "usage: hindsight [--version] [--help] recap --since <RFC3339|24h|7d>
        hindsight events --since <RFC3339|24h|7d> [--source <name>] [--schema <hindsight/event@1|hindsight/event@2>] [--unsafe-include-tool-input]
@@ -254,64 +255,28 @@ fn is_dynamic_gap(code: GapCode) -> bool {
 /// `recap`, this is a pure read: no `deck::publish`, no report directory, no
 /// side effects. stdout carries data only; every diagnostic goes to stderr.
 fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
-    let mut since_raw: Option<String> = None;
-    let mut source_filter: Option<Source> = None;
-    let mut schema = EventStreamSchema::V2;
-    let mut include_tool_input = false;
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--since" => {
-                let Some(v) = it.next() else {
-                    eprintln!("--since requires a value");
-                    return ExitCode::from(2);
-                };
-                since_raw = Some(v);
-            }
-            "--source" => {
-                let Some(v) = it.next() else {
-                    eprintln!("--source requires a value");
-                    return ExitCode::from(2);
-                };
-                let Some(source) = parse_source(&v) else {
-                    eprintln!(
-                        "events: unknown --source {v:?} (expected one of: claude-code, codex, \
-                         pi-session, pi-observability, guardian, agy, harness-deck, beads)"
-                    );
-                    return ExitCode::from(2);
-                };
-                source_filter = Some(source);
-            }
-            "--schema" => {
-                let Some(v) = it.next() else {
-                    eprintln!("--schema requires a value");
-                    return ExitCode::from(2);
-                };
-                let Some(parsed_schema) = EventStreamSchema::parse(&v) else {
-                    eprintln!(
-                        "events: unknown --schema {v:?} (expected hindsight/event@1 or hindsight/event@2)"
-                    );
-                    return ExitCode::from(2);
-                };
-                schema = parsed_schema;
-            }
-            "--unsafe-include-tool-input" => {
-                include_tool_input = true;
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
+    let EventsArgs {
+        since_raw,
+        source_filter,
+        schema,
+        include_tool_input,
+    } = match parse_events_args(it) {
+        Ok(args) => args,
+        Err(EventsArgsError::Message(message)) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
         }
-    }
-    let Some(raw) = since_raw else {
-        eprintln!("events: --since <value> is required");
-        return ExitCode::from(2);
+        Err(EventsArgsError::Usage(message)) => {
+            eprintln!("{message}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    let since = match Since::parse(&raw) {
+
+    let since = match Since::parse(&since_raw) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("events: invalid --since {raw:?}: {e}");
+            eprintln!("events: invalid --since {since_raw:?}: {e}");
             return ExitCode::from(2);
         }
     };
@@ -364,6 +329,85 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
     }
 
     write_event_stream(&events, &gaps, schema)
+}
+
+struct EventsArgs {
+    since_raw: String,
+    source_filter: Option<Source>,
+    schema: EventStreamSchema,
+    include_tool_input: bool,
+}
+
+enum EventsArgsError {
+    Message(String),
+    Usage(String),
+}
+
+fn parse_events_args(
+    it: &mut std::vec::IntoIter<String>,
+) -> Result<EventsArgs, EventsArgsError> {
+    let mut since_raw: Option<String> = None;
+    let mut source_filter: Option<Source> = None;
+    let mut schema = EventStreamSchema::V2;
+    let mut include_tool_input = false;
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--since" => {
+                let Some(v) = it.next() else {
+                    return Err(EventsArgsError::Message(
+                        "--since requires a value".to_string(),
+                    ));
+                };
+                since_raw = Some(v);
+            }
+            "--source" => {
+                let Some(v) = it.next() else {
+                    return Err(EventsArgsError::Message(
+                        "--source requires a value".to_string(),
+                    ));
+                };
+                let Some(source) = parse_source(&v) else {
+                    return Err(EventsArgsError::Message(format!(
+                        "events: unknown --source {v:?} (expected one of: claude-code, codex, \
+                         pi-session, pi-observability, guardian, agy, harness-deck, beads)"
+                    )));
+                };
+                source_filter = Some(source);
+            }
+            "--schema" => {
+                let Some(v) = it.next() else {
+                    return Err(EventsArgsError::Message(
+                        "--schema requires a value".to_string(),
+                    ));
+                };
+                let Some(parsed_schema) = EventStreamSchema::parse(&v) else {
+                    return Err(EventsArgsError::Message(format!(
+                        "events: unknown --schema {v:?} (expected hindsight/event@1 or hindsight/event@2)"
+                    )));
+                };
+                schema = parsed_schema;
+            }
+            "--unsafe-include-tool-input" => {
+                include_tool_input = true;
+            }
+            other => {
+                return Err(EventsArgsError::Usage(format!(
+                    "unknown argument: {other}"
+                )));
+            }
+        }
+    }
+    let Some(raw) = since_raw else {
+        return Err(EventsArgsError::Message(
+            "events: --since <value> is required".to_string(),
+        ));
+    };
+    Ok(EventsArgs {
+        since_raw: raw,
+        source_filter,
+        schema,
+        include_tool_input,
+    })
 }
 
 /// Surface every dynamic coverage gap without contaminating the event JSONL
@@ -469,7 +513,7 @@ fn event_id(event: &Event) -> Result<String, String> {
 }
 
 /// Identify the canonical source artifact backing an event. This uses the
-/// actual source transcript/report path, never Hindsight's disposable SQLite
+/// actual source transcript/report path, never Hindsight's disposable `SQLite`
 /// index. `raw_ref` itself remains unchanged as the exact original path and
 /// record line pointer.
 fn artifact_identity(raw_path: &str) -> Result<ArtifactIdentity, String> {
@@ -496,92 +540,8 @@ fn event_envelope(event: &Event) -> Result<EventEnvelopeV2<'_>, String> {
     })
 }
 
-/// SHA-256 implemented locally to preserve the crate's standard-library-only
-/// dependency boundary while keeping stdout artifact hashes portable.
 fn sha256_hex(input: &[u8]) -> String {
-    const INITIAL: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = input.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut state = INITIAL;
-    for chunk in padded.chunks_exact(64) {
-        let mut words = [0_u32; 64];
-        for (index, word) in words.iter_mut().take(16).enumerate() {
-            let start = index * 4;
-            *word = u32::from_be_bytes(chunk[start..start + 4].try_into().expect("four bytes"));
-        }
-        for index in 16..64 {
-            let small_sigma0 = words[index - 15].rotate_right(7)
-                ^ words[index - 15].rotate_right(18)
-                ^ (words[index - 15] >> 3);
-            let small_sigma1 = words[index - 2].rotate_right(17)
-                ^ words[index - 2].rotate_right(19)
-                ^ (words[index - 2] >> 10);
-            words[index] = words[index - 16]
-                .wrapping_add(small_sigma0)
-                .wrapping_add(words[index - 7])
-                .wrapping_add(small_sigma1);
-        }
-
-        let mut working = state;
-        for (index, constant) in K.iter().enumerate() {
-            let big_sigma1 = working[4].rotate_right(6)
-                ^ working[4].rotate_right(11)
-                ^ working[4].rotate_right(25);
-            let choice = (working[4] & working[5]) ^ ((!working[4]) & working[6]);
-            let temporary1 = working[7]
-                .wrapping_add(big_sigma1)
-                .wrapping_add(choice)
-                .wrapping_add(*constant)
-                .wrapping_add(words[index]);
-            let big_sigma0 = working[0].rotate_right(2)
-                ^ working[0].rotate_right(13)
-                ^ working[0].rotate_right(22);
-            let majority = (working[0] & working[1])
-                ^ (working[0] & working[2])
-                ^ (working[1] & working[2]);
-            let temporary2 = big_sigma0.wrapping_add(majority);
-
-            working[7] = working[6];
-            working[6] = working[5];
-            working[5] = working[4];
-            working[4] = working[3].wrapping_add(temporary1);
-            working[3] = working[2];
-            working[2] = working[1];
-            working[1] = working[0];
-            working[0] = temporary1.wrapping_add(temporary2);
-        }
-
-        for (state_word, working_word) in state.iter_mut().zip(working) {
-            *state_word = state_word.wrapping_add(working_word);
-        }
-    }
-
-    state
-        .iter()
-        .map(|word| format!("{word:08x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(input))
 }
 
 /// Keep only events at or after `cutoff` (UTC epoch seconds), same
@@ -791,6 +751,18 @@ mod tests {
         // pi-observability as distinct sources, no unified "pi".
         assert_eq!(parse_source("pi"), None);
         assert_eq!(parse_source(""), None);
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     // -- redact_tool_input (default-deny secret egress) ------------------------
