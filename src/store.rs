@@ -1,4 +1,4 @@
-//! Rebuildable SQLite index for Hindsight's canonical evidence.
+//! Rebuildable `SQLite` index for Hindsight's canonical evidence.
 //!
 //! The database stores redacted, derived facts and references. Raw harness
 //! artifacts and the append-only observation journal remain canonical files
@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// SQLite application identifier for Hindsight databases.
+/// `SQLite` application identifier for Hindsight databases.
 pub const APPLICATION_ID: u32 = 0x484E_4453;
 
 /// Latest schema version understood by this build.
@@ -44,12 +44,12 @@ impl std::error::Error for StoreError {}
 /// Result alias for Hindsight store operations.
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-/// Outcome returned by an SQLite integrity check.
+/// Outcome returned by an `SQLite` integrity check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityCheck {
-    /// SQLite reported that the database is structurally sound.
+    /// `SQLite` reported that the database is structurally sound.
     Ok,
-    /// SQLite could not read the database cleanly or reported integrity errors.
+    /// `SQLite` could not read the database cleanly or reported integrity errors.
     Corrupt(Vec<String>),
 }
 
@@ -76,8 +76,9 @@ impl Store {
 
         let mut conn = Connection::open(&path)
             .map_err(|err| StoreError::new(format!("open store {}: {err}", path.display())))?;
+        let version = validate_database(&conn)?;
         configure_connection(&conn)?;
-        migrate(&mut conn)?;
+        migrate(&mut conn, version)?;
         restrict_database_permissions(&path)?;
 
         Ok(Self { path, conn })
@@ -100,7 +101,7 @@ impl Store {
         Self::open(path)
     }
 
-    /// Run SQLite's integrity check without opening the store for writes.
+    /// Run `SQLite`'s integrity check without opening the store for writes.
     pub fn integrity_check(path: impl AsRef<Path>) -> Result<IntegrityCheck> {
         let path = path.as_ref();
         if !path.is_file() {
@@ -148,7 +149,7 @@ impl Store {
         &self.path
     }
 
-    /// Read the current SQLite schema version.
+    /// Read the current `SQLite` schema version.
     pub fn schema_version(&self) -> Result<u32> {
         pragma_u32(&self.conn, "user_version")
     }
@@ -158,7 +159,7 @@ impl Store {
         pragma_u32(&self.conn, "application_id")
     }
 
-    /// Read the current SQLite journal mode.
+    /// Read the current `SQLite` journal mode.
     pub fn journal_mode(&self) -> Result<String> {
         self.conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -194,7 +195,7 @@ fn configure_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
+fn validate_database(conn: &Connection) -> Result<u32> {
     let application_id = pragma_u32(conn, "application_id")?;
     let version = pragma_u32(conn, "user_version")?;
     if application_id != 0 && application_id != APPLICATION_ID {
@@ -213,7 +214,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "store database is unrecognized and has no Hindsight application_id",
         ));
     }
+    Ok(version)
+}
 
+fn migrate(conn: &mut Connection, version: u32) -> Result<()> {
     let transaction = conn
         .transaction()
         .map_err(|err| StoreError::new(format!("begin store migration transaction: {err}")))?;
@@ -350,15 +354,18 @@ mod tests {
         let root = temp_root("newer-schema");
         let db_path = root.join("hindsight.sqlite3");
         let conn = rusqlite::Connection::open(&db_path).expect("create future database");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .expect("set WAL journal mode");
+        assert_eq!(journal_mode, "wal");
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .expect("set application id");
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .expect("set future schema version");
         drop(conn);
 
-        let err = match Store::open(&db_path) {
-            Ok(_) => panic!("newer schema must fail closed"),
-            Err(err) => err,
+        let Err(err) = Store::open(&db_path) else {
+            panic!("newer schema must fail closed");
         };
         assert!(err.to_string().contains("newer than supported"));
 
@@ -367,6 +374,10 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("read unchanged schema version");
         assert_eq!(version, SCHEMA_VERSION + 1);
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read unchanged journal mode");
+        assert_eq!(journal_mode, "wal");
         drop(conn);
         fs::remove_dir_all(root).expect("remove temporary root");
     }
