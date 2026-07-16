@@ -1132,7 +1132,7 @@ mod tests {
             pi_observability: missing.clone(),
             agy: missing.clone(),
             harness_deck: missing,
-            beads: root,
+            beads: root.clone(),
         };
         let (events, gaps) = collect_events(&roots);
 
@@ -1152,7 +1152,7 @@ mod tests {
                 && gap.detail.contains("malformed JSON")
         }));
 
-        fs::remove_dir_all(interactions.ancestors().nth(2).unwrap()).expect("remove fixture root");
+        fs::remove_dir_all(&root).expect("remove fixture root");
     }
 
     #[test]
