@@ -22,7 +22,7 @@
 
 use crate::event::{Event, EventKind, Source};
 use crate::gaps::{self, GapNote};
-use crate::sources::{agy, beads, claude_code, codex, harness_deck, pi};
+use crate::sources::{self, agy, beads, claude_code, codex, harness_deck, pi};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -293,7 +293,7 @@ fn scan_claude_code(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote
     scan_source(
         root,
         Source::ClaudeCode,
-        claude_code::discover_transcript_files,
+        claude_code::discover_transcript_files_with_gaps,
         |path, contents| claude_code::parse_str(path, contents).into_generic(),
         events,
         gaps,
@@ -304,7 +304,7 @@ fn scan_codex(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
     scan_source(
         root,
         Source::Codex,
-        codex::discover_rollout_files,
+        codex::discover_rollout_files_with_gaps,
         |path, contents| codex::parse_str(path, contents).into_generic(),
         events,
         gaps,
@@ -315,7 +315,7 @@ fn scan_pi_session(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>
     scan_source(
         root,
         Source::PiSession,
-        pi::discover_session_files,
+        pi::discover_session_files_with_gaps,
         |path, contents| pi::parse_session_str(path, contents).into_generic(),
         events,
         gaps,
@@ -329,7 +329,7 @@ fn scan_pi_observability(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<Ga
     scan_source(
         root,
         Source::PiObservability,
-        pi::discover_observability_files,
+        pi::discover_observability_files_with_gaps,
         |path, contents| pi::parse_observability_str(path, contents).into_generic(),
         events,
         gaps,
@@ -340,7 +340,7 @@ fn scan_agy(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
     scan_source(
         root,
         Source::Agy,
-        agy::discover_log_files,
+        agy::discover_log_files_with_gaps,
         |path, contents| agy::parse_str(path, contents).into_generic(),
         events,
         gaps,
@@ -351,7 +351,7 @@ fn scan_harness_deck(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNot
     scan_source(
         root,
         Source::HarnessDeck,
-        harness_deck::discover_report_files,
+        harness_deck::discover_report_files_with_gaps,
         |path, contents| harness_deck::parse_str(path, contents).into_generic(),
         events,
         gaps,
@@ -362,7 +362,7 @@ fn scan_beads(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
     scan_source(
         root,
         Source::Beads,
-        beads::discover_interactions_files,
+        beads::discover_interactions_files_with_gaps,
         |path, contents| beads::parse_str(path, contents).into_generic(),
         events,
         gaps,
@@ -375,7 +375,7 @@ fn scan_beads(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
 fn scan_source(
     root: &Path,
     source: Source,
-    discover: fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+    discover: fn(&Path) -> std::io::Result<sources::DiscoveryResult>,
     parse: fn(&str, &str) -> ParsedSource,
     events: &mut Vec<Event>,
     gaps: &mut Vec<GapNote>,
@@ -384,8 +384,8 @@ fn scan_source(
         gaps.push(gaps::missing_source_root(Some(source), root));
         return;
     }
-    let files = match discover(root) {
-        Ok(files) => files,
+    let discovery = match discover(root) {
+        Ok(discovery) => discovery,
         Err(err) => {
             gaps.push(gaps::parse_failure(
                 source,
@@ -396,7 +396,16 @@ fn scan_source(
             return;
         }
     };
-    for file in files {
+    sources::log_discovery_gaps(&discovery.gaps);
+    for discovery_gap in discovery.gaps {
+        gaps.push(gaps::parse_failure(
+            source,
+            &discovery_gap.path.display().to_string(),
+            0,
+            &discovery_gap.reason,
+        ));
+    }
+    for file in discovery.files {
         let path = file.display().to_string();
         match fs::read(&file) {
             Ok(bytes) => {

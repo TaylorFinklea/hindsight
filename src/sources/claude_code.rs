@@ -1,6 +1,7 @@
 //! Claude Code session JSONL parser — `~/.claude/projects/<slug>/<sessionId>.jsonl` (M1).
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -415,10 +416,19 @@ pub fn parse_transcripts(
 
 /// Discover transcript JSONL files below a Claude Code project root, skipping sidecar/noise paths.
 pub fn discover_transcript_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let result = discover_transcript_files_with_gaps(root)?;
+    log_discovery_gaps(&result.gaps);
+    Ok(result.files)
+}
+
+pub(crate) fn discover_transcript_files_with_gaps(
+    root: &Path,
+) -> io::Result<DiscoveryResult> {
     let mut files = Vec::new();
-    visit_transcript_files(root, &mut files)?;
+    let mut gaps = Vec::new();
+    visit_transcript_files(root, &mut files, &mut gaps)?;
     files.sort();
-    Ok(files)
+    Ok(DiscoveryResult { files, gaps })
 }
 
 /// Return whether a path is a Claude Code transcript file rather than sidecar/noise data.
@@ -465,7 +475,11 @@ fn parent_ref_from_meta(
     }
 }
 
-fn visit_transcript_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+fn visit_transcript_files(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    gaps: &mut Vec<crate::sources::DiscoveryGap>,
+) -> io::Result<()> {
     if path.components().any(is_noise_component) {
         return Ok(());
     }
@@ -479,8 +493,13 @@ fn visit_transcript_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<(
         return Ok(());
     }
 
-    for entry in fs::read_dir(path)? {
-        visit_transcript_files(&entry?.path(), files)?;
+    for child in read_dir_entries(path, gaps)? {
+        if let Err(err) = visit_transcript_files(&child, files, gaps) {
+            gaps.push(crate::sources::DiscoveryGap {
+                path: child,
+                reason: format!("unreadable discovery path: {err}"),
+            });
+        }
     }
     Ok(())
 }

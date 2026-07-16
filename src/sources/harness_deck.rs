@@ -1,9 +1,9 @@
 //! `harness-deck` report reader — `~/.harness/reports/<project>/<run>/report.json`.
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -73,13 +73,24 @@ pub fn parse_str(path: &str, contents: &str) -> HarnessDeckParseResult {
 /// Files are returned sorted for stable ordering. Missing or non-directory
 /// roots yield an empty list, matching the other source discovery helpers.
 pub fn discover_report_files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    visit_report_files(root, &mut files)?;
-    files.sort();
-    Ok(files)
+    let result = discover_report_files_with_gaps(root)?;
+    log_discovery_gaps(&result.gaps);
+    Ok(result.files)
 }
 
-fn visit_report_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn discover_report_files_with_gaps(root: &Path) -> io::Result<DiscoveryResult> {
+    let mut files = Vec::new();
+    let mut gaps = Vec::new();
+    visit_report_files(root, &mut files, &mut gaps)?;
+    files.sort();
+    Ok(DiscoveryResult { files, gaps })
+}
+
+fn visit_report_files(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    gaps: &mut Vec<crate::sources::DiscoveryGap>,
+) -> io::Result<()> {
     if path.is_file() {
         if path.file_name().and_then(OsStr::to_str) == Some("report.json") {
             files.push(path.to_path_buf());
@@ -90,8 +101,13 @@ fn visit_report_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
         return Ok(());
     }
 
-    for entry in fs::read_dir(path)? {
-        visit_report_files(&entry?.path(), files)?;
+    for child in read_dir_entries(path, gaps)? {
+        if let Err(err) = visit_report_files(&child, files, gaps) {
+            gaps.push(crate::sources::DiscoveryGap {
+                path: child,
+                reason: format!("unreadable discovery path: {err}"),
+            });
+        }
     }
     Ok(())
 }

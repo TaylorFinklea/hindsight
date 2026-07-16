@@ -1,8 +1,8 @@
 //! `beads` `interactions.jsonl` reader — `<repo>/.beads/interactions.jsonl`.
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
 use serde_json::{Value, json};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -155,29 +155,37 @@ pub fn parse_str(path: &str, contents: &str) -> BeadsParseResult {
 /// Missing or non-directory roots yield an empty list, matching the other
 /// source discovery helpers.
 pub fn discover_interactions_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let result = discover_interactions_files_with_gaps(root)?;
+    log_discovery_gaps(&result.gaps);
+    Ok(result.files)
+}
+
+pub(crate) fn discover_interactions_files_with_gaps(
+    root: &Path,
+) -> io::Result<DiscoveryResult> {
     let mut files = Vec::new();
+    let mut gaps = Vec::new();
     if !root.is_dir() {
-        return Ok(files);
+        return Ok(DiscoveryResult { files, gaps });
     }
 
     let root_beads = root.join(".beads");
     if root_beads.is_dir() {
         let root_interactions = root_beads.join("interactions.jsonl");
-        return Ok(if root_interactions.is_file() {
-            vec![root_interactions]
-        } else {
-            Vec::new()
-        });
+        if root_interactions.is_file() {
+            files.push(root_interactions);
+        }
+        return Ok(DiscoveryResult { files, gaps });
     }
 
-    for entry in fs::read_dir(root)? {
-        let interactions = entry?.path().join(".beads/interactions.jsonl");
+    for child in read_dir_entries(root, &mut gaps)? {
+        let interactions = child.join(".beads/interactions.jsonl");
         if interactions.is_file() {
             files.push(interactions);
         }
     }
     files.sort();
-    Ok(files)
+    Ok(DiscoveryResult { files, gaps })
 }
 
 fn field_change_summary(new_value: Option<&Value>, reason: &str) -> String {

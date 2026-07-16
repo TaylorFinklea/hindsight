@@ -79,6 +79,7 @@
 //! missing `sessionFile` yields a gap, never a fatal error.
 
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
+use crate::sources::{DiscoveryResult, log_discovery_gaps, read_dir_entries};
 use crate::sources::guardian::{self, GuardianContext};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -890,10 +891,17 @@ pub fn parse_observability(
 /// recursive walk for `.jsonl` files matches that nesting. Files are returned
 /// sorted for stable ordering.
 pub fn discover_session_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let result = discover_session_files_with_gaps(root)?;
+    log_discovery_gaps(&result.gaps);
+    Ok(result.files)
+}
+
+pub(crate) fn discover_session_files_with_gaps(root: &Path) -> io::Result<DiscoveryResult> {
     let mut files = Vec::new();
-    visit_jsonl(root, &mut files)?;
+    let mut gaps = Vec::new();
+    visit_jsonl(root, &mut files, &mut gaps)?;
     files.sort();
-    Ok(files)
+    Ok(DiscoveryResult { files, gaps })
 }
 
 /// Discover pi observability JSONL files below a logs root (recursive).
@@ -901,13 +909,26 @@ pub fn discover_session_files(root: &Path) -> io::Result<Vec<PathBuf>> {
 /// Observability logs live as `~/.pi/agent/logs/session-<id>.jsonl`; a
 /// recursive walk for `.jsonl` files matches. Files are returned sorted.
 pub fn discover_observability_files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    visit_jsonl(root, &mut files)?;
-    files.sort();
-    Ok(files)
+    let result = discover_observability_files_with_gaps(root)?;
+    log_discovery_gaps(&result.gaps);
+    Ok(result.files)
 }
 
-fn visit_jsonl(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn discover_observability_files_with_gaps(
+    root: &Path,
+) -> io::Result<DiscoveryResult> {
+    let mut files = Vec::new();
+    let mut gaps = Vec::new();
+    visit_jsonl(root, &mut files, &mut gaps)?;
+    files.sort();
+    Ok(DiscoveryResult { files, gaps })
+}
+
+fn visit_jsonl(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    gaps: &mut Vec<crate::sources::DiscoveryGap>,
+) -> io::Result<()> {
     if path.is_file() {
         if path.extension().and_then(OsStr::to_str) == Some("jsonl") {
             files.push(path.to_path_buf());
@@ -917,8 +938,13 @@ fn visit_jsonl(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     if !path.is_dir() {
         return Ok(());
     }
-    for entry in fs::read_dir(path)? {
-        visit_jsonl(&entry?.path(), files)?;
+    for child in read_dir_entries(path, gaps)? {
+        if let Err(err) = visit_jsonl(&child, files, gaps) {
+            gaps.push(crate::sources::DiscoveryGap {
+                path: child,
+                reason: format!("unreadable discovery path: {err}"),
+            });
+        }
     }
     Ok(())
 }
