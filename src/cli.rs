@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
+use std::{collections::HashMap, path::Path};
 
 use crate::config::{self, Since};
 use hindsight::event::{redacted_tool_summary, Event, Source};
@@ -497,10 +498,31 @@ struct EventEnvelopeV2<'a> {
     artifact: ArtifactIdentity,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct ArtifactIdentity {
     path: String,
     sha256: String,
+}
+
+#[derive(Default)]
+struct ArtifactIdentityCache {
+    identities: HashMap<PathBuf, Result<ArtifactIdentity, String>>,
+}
+
+impl ArtifactIdentityCache {
+    fn get(&mut self, raw_path: &str) -> Result<ArtifactIdentity, String> {
+        let canonical = std::fs::canonicalize(raw_path)
+            .map_err(|err| format!("cannot canonicalize raw source artifact {raw_path:?}: {err}"))?;
+        self.identities
+            .entry(canonical.clone())
+            .or_insert_with(|| artifact_identity_from_canonical(&canonical))
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn identity_count(&self) -> usize {
+        self.identities.len()
+    }
 }
 
 /// Derive an event's stable ID from its final wire event. Callers redact the
@@ -516,9 +538,7 @@ fn event_id(event: &Event) -> Result<String, String> {
 /// actual source transcript/report path, never Hindsight's disposable `SQLite`
 /// index. `raw_ref` itself remains unchanged as the exact original path and
 /// record line pointer.
-fn artifact_identity(raw_path: &str) -> Result<ArtifactIdentity, String> {
-    let canonical = std::fs::canonicalize(raw_path)
-        .map_err(|err| format!("cannot canonicalize raw source artifact {raw_path:?}: {err}"))?;
+fn artifact_identity_from_canonical(canonical: &Path) -> Result<ArtifactIdentity, String> {
     let contents = std::fs::read(&canonical).map_err(|err| {
         format!(
             "cannot read raw source artifact {}: {err}",
@@ -531,12 +551,15 @@ fn artifact_identity(raw_path: &str) -> Result<ArtifactIdentity, String> {
     })
 }
 
-fn event_envelope(event: &Event) -> Result<EventEnvelopeV2<'_>, String> {
+fn event_envelope<'a>(
+    event: &'a Event,
+    artifact_cache: &mut ArtifactIdentityCache,
+) -> Result<EventEnvelopeV2<'a>, String> {
     Ok(EventEnvelopeV2 {
         schema: EventStreamSchema::V2.tag(),
         event_id: event_id(event)?,
         event,
-        artifact: artifact_identity(&event.raw_ref.path)?,
+        artifact: artifact_cache.get(&event.raw_ref.path)?,
     })
 }
 
@@ -613,8 +636,9 @@ fn write_events<W: Write>(
     schema: EventStreamSchema,
     out: &mut W,
 ) -> EventsWriteOutcome {
+    let mut artifact_cache = ArtifactIdentityCache::default();
     for event in events {
-        let line = match serialize_event(event, schema) {
+        let line = match serialize_event(event, schema, &mut artifact_cache) {
             Ok(line) => line,
             Err(e) => return EventsWriteOutcome::Failed(e),
         };
@@ -633,13 +657,17 @@ fn write_events<W: Write>(
     }
 }
 
-fn serialize_event(event: &Event, schema: EventStreamSchema) -> Result<String, String> {
+fn serialize_event(
+    event: &Event,
+    schema: EventStreamSchema,
+    artifact_cache: &mut ArtifactIdentityCache,
+) -> Result<String, String> {
     match schema {
         EventStreamSchema::V1 => {
             serde_json::to_string(event).map_err(|err| format!("failed to serialize event: {err}"))
         }
         EventStreamSchema::V2 => {
-            let envelope = event_envelope(event)?;
+            let envelope = event_envelope(event, artifact_cache)?;
             serde_json::to_string(&envelope)
                 .map_err(|err| format!("failed to serialize event envelope: {err}"))
         }
@@ -922,6 +950,17 @@ mod tests {
             );
             assert!(v["artifact"]["sha256"].as_str().is_some());
         }
+    }
+
+    #[test]
+    fn repeated_events_load_one_artifact_identity() {
+        let event = sample_event(Source::ClaudeCode, "t", "");
+        let mut cache = ArtifactIdentityCache::default();
+
+        serialize_event(&event, EventStreamSchema::V2, &mut cache).expect("first event");
+        serialize_event(&event, EventStreamSchema::V2, &mut cache).expect("repeated event");
+
+        assert_eq!(cache.identity_count(), 1);
     }
 
     #[test]
