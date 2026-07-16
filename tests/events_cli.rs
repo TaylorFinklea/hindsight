@@ -38,9 +38,15 @@ fn events_for(source: &str, override_name: &str, root: PathBuf) -> Vec<Value> {
         .output()
         .expect("run hindsight events");
 
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{source} command should report incomplete coverage: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
-        output.status.success(),
-        "{source} command failed: {}",
+        String::from_utf8_lossy(&output.stderr).contains("events: incomplete coverage"),
+        "{source} command did not surface coverage gaps: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).expect("events stdout is UTF-8");

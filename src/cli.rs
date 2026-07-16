@@ -1,8 +1,8 @@
 //! Hand-rolled subcommand parsing and exit-code convention.
 //!
 //! Mirror of `harness-conductor/src/cli.rs` — no `clap`, no `getopts`.
-//! Exit codes: 0 ok (only the expected fixed-ledger gaps), 1 recap discovered
-//! dynamic gaps/parse failures, 2 usage/config error. The recap subcommand
+//! Exit codes: 0 ok (only the expected fixed-ledger gaps), 1 recap or events
+//! discovered dynamic gaps/parse failures, 2 usage/config error. The recap subcommand
 //! discovers + parses the wired sources, writes a harness-deck report, and
 //! prints its path. The events subcommand discovers + parses the same wired
 //! sources but streams the normalized events as JSONL on stdout instead of
@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use crate::config::{self, Since};
 use hindsight::event::{redacted_tool_summary, Event, Source};
-use hindsight::gaps::GapCode;
+use hindsight::gaps::{source_label, GapCode, GapNote};
 use hindsight::recap::RecapRoots;
 use hindsight::store::{IntegrityCheck, Store};
 
@@ -334,7 +334,7 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         );
     }
 
-    let (events, _gaps) = hindsight::recap::collect_events(&recap_roots);
+    let (events, gaps) = hindsight::recap::collect_events(&recap_roots);
     let mut events = filter_since(events, cutoff);
     if let Some(source) = source_filter {
         events = filter_source(events, source);
@@ -343,14 +343,42 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         redact_tool_input(&mut events);
     }
 
+    report_event_gaps(&gaps);
+
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     match write_events(&events, &mut out) {
-        EventsWriteOutcome::Done | EventsWriteOutcome::BrokenPipe => ExitCode::SUCCESS,
+        EventsWriteOutcome::Done | EventsWriteOutcome::BrokenPipe => {
+            if gaps.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         EventsWriteOutcome::Failed(msg) => {
             eprintln!("events: {msg}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Surface every dynamic coverage gap without contaminating the event JSONL
+/// stream. A non-zero exit from [`run_events`] makes incomplete output
+/// machine-detectable even when a consumer ignores stderr.
+fn report_event_gaps(gaps: &[GapNote]) {
+    if gaps.is_empty() {
+        return;
+    }
+    eprintln!(
+        "events: incomplete coverage — {} dynamic gap(s) discovered",
+        gaps.len()
+    );
+    for gap in gaps {
+        let source = gap.source.map(source_label).unwrap_or("global");
+        eprintln!(
+            "events: gap code={:?} source={source}: {}",
+            gap.code, gap.detail
+        );
     }
 }
 
