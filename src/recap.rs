@@ -398,8 +398,9 @@ fn scan_source(
     };
     for file in files {
         let path = file.display().to_string();
-        match fs::read_to_string(&file) {
-            Ok(contents) => {
+        match fs::read(&file) {
+            Ok(bytes) => {
+                let contents = String::from_utf8_lossy(&bytes);
                 let parsed = parse(&path, &contents);
                 events.extend(parsed.events);
                 for (gpath, gline, greason) in parsed.record_gaps {
@@ -1103,6 +1104,55 @@ mod tests {
         let (events, _gaps) = collect_events(&fixture_roots());
         let (events_again, _gaps_again) = collect_events(&fixture_roots());
         assert_eq!(events.len(), events_again.len());
+    }
+
+    #[test]
+    fn collect_events_preserves_records_around_invalid_utf8() {
+        let root = std::env::temp_dir().join(format!(
+            "hindsight-invalid-utf8-{}",
+            std::process::id()
+        ));
+        let interactions = root.join("repo/.beads/interactions.jsonl");
+        fs::create_dir_all(interactions.parent().unwrap()).expect("create fixture root");
+
+        let before = br#"{"kind":"field_change","created_at":"2026-07-01T00:00:00Z","actor":"before","issue_id":"before","extra":{"field":"status","new_value":"open"}}"#;
+        let after = br#"{"kind":"field_change","created_at":"2026-07-01T00:00:02Z","actor":"after","issue_id":"after","extra":{"field":"status","new_value":"closed"}}"#;
+        let mut contents = before.to_vec();
+        contents.push(b'\n');
+        contents.extend_from_slice(b"{invalid utf-8: \xff}\n");
+        contents.extend_from_slice(after);
+        contents.push(b'\n');
+        fs::write(&interactions, contents).expect("write fixture transcript");
+
+        let missing = root.join("missing");
+        let roots = RecapRoots {
+            claude_code: missing.clone(),
+            codex: missing.clone(),
+            pi_sessions: missing.clone(),
+            pi_observability: missing.clone(),
+            agy: missing.clone(),
+            harness_deck: missing,
+            beads: root,
+        };
+        let (events, gaps) = collect_events(&roots);
+
+        let beads_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.source == Source::Beads)
+            .collect();
+        assert_eq!(beads_events.len(), 2);
+        assert_eq!(beads_events[0].session_id, "before");
+        assert_eq!(beads_events[1].session_id, "after");
+        assert!(gaps.iter().any(|gap| {
+            gap.code == GapCode::ParseFailure
+                && gap
+                    .raw_ref
+                    .as_ref()
+                    .is_some_and(|raw| raw.path.ends_with("repo/.beads/interactions.jsonl") && raw.line == 2)
+                && gap.detail.contains("malformed JSON")
+        }));
+
+        fs::remove_dir_all(interactions.ancestors().nth(2).unwrap()).expect("remove fixture root");
     }
 
     #[test]
