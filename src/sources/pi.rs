@@ -81,6 +81,7 @@
 use crate::event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 use crate::sources::guardian::{self, GuardianContext};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -119,6 +120,13 @@ pub struct SessionParseOptions<'a> {
     pub commit_message_base: Option<&'a Path>,
 }
 
+struct PendingCommit {
+    timestamp: String,
+    line_number: u64,
+    message: Option<String>,
+    usage: Usage,
+}
+
 struct SessionParser<'a> {
     path: &'a str,
     contents: &'a str,
@@ -129,6 +137,7 @@ struct SessionParser<'a> {
     cwd: Option<String>,
     current_provider: Option<String>,
     current_model: Option<String>,
+    pending_commits: HashMap<String, PendingCommit>,
 }
 
 impl<'a> SessionParser<'a> {
@@ -143,6 +152,7 @@ impl<'a> SessionParser<'a> {
             cwd: None,
             current_provider: None,
             current_model: None,
+            pending_commits: HashMap::new(),
         }
     }
 
@@ -266,6 +276,11 @@ impl<'a> SessionParser<'a> {
     }
 
     fn handle_tool_result(&mut self, message: &Value, timestamp: &str, line_number: u64) {
+        let pending_commit = message
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .and_then(|id| self.pending_commits.remove(id));
+        let succeeded = tool_result_succeeded(message);
         let name = message
             .get("toolName")
             .and_then(Value::as_str)
@@ -294,6 +309,26 @@ impl<'a> SessionParser<'a> {
             Usage::default(),
         ) {
             self.events.push(event);
+        }
+
+        if succeeded {
+            if let Some(pending) = pending_commit {
+                if let Some(event) = self.build_event(
+                    &pending.timestamp,
+                    pending.line_number,
+                    EventKind::CommitEvidence,
+                    Tool {
+                        name: "git commit".to_string(),
+                        input_summary: pending
+                            .message
+                            .as_deref()
+                            .map_or_else(String::new, truncate),
+                    },
+                    pending.usage,
+                ) {
+                    self.events.push(event);
+                }
+            }
         }
     }
 
@@ -345,19 +380,19 @@ impl<'a> SessionParser<'a> {
             return;
         };
 
+        let Some(tool_call_id) = item.get("id").and_then(Value::as_str) else {
+            return;
+        };
         let message = self.extract_commit_message(command, line_number);
-        if let Some(event) = self.build_event(
-            timestamp,
-            line_number,
-            EventKind::CommitEvidence,
-            Tool {
-                name: "git commit".to_string(),
-                input_summary: message.as_deref().map_or_else(String::new, truncate),
+        self.pending_commits.insert(
+            tool_call_id.to_string(),
+            PendingCommit {
+                timestamp: timestamp.to_string(),
+                line_number,
+                message,
+                usage,
             },
-            usage,
-        ) {
-            self.events.push(event);
-        }
+        );
     }
 
     fn extract_commit_message(&mut self, command: &str, line_number: u64) -> Option<String> {
@@ -908,7 +943,37 @@ fn usage_from_agent_end(record: &Value) -> Usage {
 // ---------------------------------------------------------------------------
 
 fn is_git_commit_command(command: &str) -> bool {
-    command.contains("git commit")
+    let words = shell_words(command);
+    words.windows(2).enumerate().any(|(index, window)| {
+        is_git_executable(&window[0])
+            && window[1] == "commit"
+            && (index == 0
+                || matches!(
+                    words[index - 1].as_str(),
+                    "&&" | "||" | "|" | ";"
+                ))
+    })
+}
+
+fn is_git_executable(word: &str) -> bool {
+    Path::new(word).file_name().and_then(OsStr::to_str) == Some("git")
+}
+
+fn tool_result_succeeded(result: &Value) -> bool {
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    match result.get("exitCode").or_else(|| result.get("exit_code")) {
+        None => true,
+        Some(Value::Number(code)) => code.as_i64() == Some(0),
+        Some(Value::String(code)) => code == "0",
+        Some(_) => false,
+    }
 }
 
 fn shell_flag_value(command: &str, flag: &str) -> Option<String> {
@@ -1149,9 +1214,46 @@ mod tests {
         assert!(messages.contains(&"hindsight-m2-pi: inline parser"));
         assert!(messages.contains(&"hindsight-m2-pi: heredoc parser\n\nBody from heredoc fixture."));
         assert!(messages.contains(&"hindsight-m2-pi: file parser\n\nBody from file fixture."));
+        assert_eq!(messages.len(), 3, "failed git commits must not emit evidence");
+    }
+
+    #[test]
+    fn parse_session_ignores_embedded_git_commit_substrings() {
+        let contents = session_with_bash_result(
+            "printf 'git commit -m \"literal-secret\"'",
+            false,
+            Some(0),
+        );
+
+        let result = parse_session_str("embedded.jsonl", &contents);
+
         assert!(
-            messages.contains(&""),
-            "missing -F target should emit evidence without inventing a message"
+            result
+                .events
+                .iter()
+                .all(|event| event.kind != EventKind::CommitEvidence),
+            "a non-committing command containing git commit text must not emit evidence"
+        );
+    }
+
+    #[test]
+    fn parse_session_ignores_failed_file_commit_even_when_message_file_is_readable() {
+        let contents = session_with_bash_result("git commit -F commit-message.txt", true, Some(1));
+
+        let result = parse_session(
+            "failed-file-commit.jsonl",
+            &contents,
+            SessionParseOptions {
+                commit_message_base: Some(Path::new("tests/fixtures/pi-session")),
+            },
+        );
+
+        assert!(
+            result
+                .events
+                .iter()
+                .all(|event| event.kind != EventKind::CommitEvidence),
+            "a failed git commit must not emit its -F file contents as evidence"
         );
     }
 
@@ -1166,6 +1268,50 @@ mod tests {
             .expect("missing -F target should be reported as a gap");
         assert_eq!(gap.path, SESSION_PATH);
         assert!(gap.reason.contains("missing-message.txt"));
+    }
+
+    fn session_with_bash_result(command: &str, is_error: bool, exit_code: Option<i64>) -> String {
+        let mut result = serde_json::json!({
+            "type": "message",
+            "timestamp": "2026-07-01T11:00:04.500Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": "result"}],
+                "isError": is_error
+            }
+        });
+        if let Some(exit_code) = exit_code {
+            result["message"]["exitCode"] = serde_json::json!(exit_code);
+        }
+
+        [
+            serde_json::json!({
+                "type": "session",
+                "id": "session-test",
+                "timestamp": "2026-07-01T11:00:00.000Z",
+                "cwd": "/tmp"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-07-01T11:00:04.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": "call-1",
+                        "name": "bash",
+                        "arguments": {"command": command}
+                    }]
+                }
+            }),
+            result,
+        ]
+        .into_iter()
+        .map(|record| record.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
     }
 
     #[test]
