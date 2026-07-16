@@ -149,6 +149,10 @@ impl Store {
         &self.path
     }
 
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Read the current `SQLite` schema version.
     pub fn schema_version(&self) -> Result<u32> {
         pragma_u32(&self.conn, "user_version")

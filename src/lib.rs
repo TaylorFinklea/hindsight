@@ -8,6 +8,7 @@
 
 pub mod event;
 pub mod gaps;
+pub mod ingest;
 pub mod recap;
 pub mod sources;
 pub mod store;
