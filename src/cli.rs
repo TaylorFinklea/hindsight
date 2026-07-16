@@ -639,6 +639,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn redact_tool_input_clears_decision_usage_and_quota_summaries() {
+        let mut decision = sample_event(Source::Guardian, "t", "allow shell command");
+        decision.kind = EventKind::Decision;
+        let mut usage = sample_event(Source::Codex, "t", "input tokens: 100");
+        usage.kind = EventKind::Usage;
+        let mut quota = sample_event(Source::Agy, "t", "resets in 110h25m4s");
+        quota.kind = EventKind::Quota;
+
+        let mut events = vec![decision, usage, quota];
+        redact_tool_input(&mut events);
+
+        assert_eq!(events[0].kind, EventKind::Decision);
+        assert_eq!(events[0].tool.input_summary, "");
+        assert_eq!(events[1].kind, EventKind::Usage);
+        assert_eq!(events[1].tool.input_summary, "");
+        assert_eq!(events[2].kind, EventKind::Quota);
+        assert_eq!(events[2].tool.input_summary, "");
+    }
+
     // -- filter_since / filter_source ------------------------------------------
 
     #[test]
