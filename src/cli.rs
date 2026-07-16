@@ -20,18 +20,19 @@ use hindsight::recap::RecapRoots;
 use hindsight::store::{IntegrityCheck, Store};
 
 const USAGE: &str = "usage: hindsight [--version] [--help] recap --since <RFC3339|24h|7d>
-       hindsight events --since <RFC3339|24h|7d> [--source <name>] [--unsafe-include-tool-input]
+       hindsight events --since <RFC3339|24h|7d> [--source <name>] [--schema <hindsight/event@1|hindsight/event@2>] [--unsafe-include-tool-input]
        hindsight db integrity-check [--path <database>]
        hindsight db rebuild [--path <database>]
 
 Subcommands:
   recap    Discover the wired sources, tally events, write a harness-deck report, print its path.
-  events   Stream normalized events as JSONL on stdout, one Event per line. Pure read: no report is written.
+  events   Stream normalized events as JSONL on stdout. Defaults to hindsight/event@2 envelopes. Pure read: no report is written.
   db       Manage the rebuildable derived SQLite index. Defaults to ~/.local/share/hindsight/hindsight.sqlite3.
 
 Options:
   --since <value>                 Required by recap and events. RFC3339 timestamp or relative duration (<N>h|<N>d|<N>m).
   --source <name>                 events only. Filter to one source: claude-code|codex|pi-session|pi-observability|guardian|agy|harness-deck|beads.
+  --schema <name>                 events only. Output schema: hindsight/event@2 (default) or the temporary hindsight/event@1 compatibility shape.
   --path <database>               db only. Override the default derived SQLite database path.
   --unsafe-include-tool-input     events only. Include tool.input_summary verbatim for every event kind. Without this flag, input_summary is still redacted-by-risk: commit_evidence keeps its commit message (already public in `git log`; zero incremental disclosure), but every other kind (raw shell commands, prompts, file content) is cleared because it may hold a secret. Prints a warning to stderr.
   --version                       Print the hindsight version.
@@ -255,6 +256,7 @@ fn is_dynamic_gap(code: GapCode) -> bool {
 fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
     let mut since_raw: Option<String> = None;
     let mut source_filter: Option<Source> = None;
+    let mut schema = EventStreamSchema::V2;
     let mut include_tool_input = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -278,6 +280,19 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 source_filter = Some(source);
+            }
+            "--schema" => {
+                let Some(v) = it.next() else {
+                    eprintln!("--schema requires a value");
+                    return ExitCode::from(2);
+                };
+                let Some(parsed_schema) = EventStreamSchema::parse(&v) else {
+                    eprintln!(
+                        "events: unknown --schema {v:?} (expected hindsight/event@1 or hindsight/event@2)"
+                    );
+                    return ExitCode::from(2);
+                };
+                schema = parsed_schema;
             }
             "--unsafe-include-tool-input" => {
                 include_tool_input = true;
@@ -333,6 +348,11 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
              forward this output into a third-party or free-trains-input model context"
         );
     }
+    if schema == EventStreamSchema::V1 {
+        eprintln!(
+            "events: hindsight/event@1 compatibility output is temporary; migrate consumers to hindsight/event@2"
+        );
+    }
 
     let (events, gaps) = hindsight::recap::collect_events(&recap_roots);
     let mut events = filter_since(events, cutoff);
@@ -343,7 +363,7 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         redact_tool_input(&mut events);
     }
 
-    write_event_stream(&events, &gaps)
+    write_event_stream(&events, &gaps, schema)
 }
 
 /// Surface every dynamic coverage gap without contaminating the event JSONL
@@ -366,12 +386,16 @@ fn report_event_gaps(gaps: &[GapNote]) {
     }
 }
 
-fn write_event_stream(events: &[Event], gaps: &[GapNote]) -> ExitCode {
+fn write_event_stream(
+    events: &[Event],
+    gaps: &[GapNote],
+    schema: EventStreamSchema,
+) -> ExitCode {
     report_event_gaps(gaps);
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    match write_events(events, &mut out) {
+    match write_events(events, schema, &mut out) {
         EventsWriteOutcome::Done | EventsWriteOutcome::BrokenPipe => {
             if gaps.is_empty() {
                 ExitCode::SUCCESS
@@ -391,6 +415,173 @@ fn write_event_stream(events: &[Event], gaps: &[GapNote]) -> ExitCode {
 /// the enum's kebab-case serde naming (`claude-code`, `pi-session`, …).
 fn parse_source(raw: &str) -> Option<Source> {
     serde_json::from_value(serde_json::Value::String(raw.to_string())).ok()
+}
+
+/// Output schemas accepted by the `events` compatibility boundary.
+///
+/// `V1` is intentionally retained only while stream consumers migrate. New
+/// callers must consume the default `V2` envelope and reject any schema tag
+/// they do not recognize before acting on its event data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventStreamSchema {
+    V1,
+    V2,
+}
+
+impl EventStreamSchema {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hindsight/event@1" => Some(Self::V1),
+            "hindsight/event@2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::V1 => "hindsight/event@1",
+            Self::V2 => "hindsight/event@2",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct EventEnvelopeV2<'a> {
+    schema: &'static str,
+    event_id: String,
+    event: &'a Event,
+    artifact: ArtifactIdentity,
+}
+
+#[derive(serde::Serialize)]
+struct ArtifactIdentity {
+    path: String,
+    sha256: String,
+}
+
+/// Derive an event's stable ID from its final wire event. Callers redact the
+/// tool input before reaching this boundary, so the ID cannot be used to
+/// correlate the default stream with an unsafe raw-input variant.
+fn event_id(event: &Event) -> Result<String, String> {
+    let canonical_event = serde_json::to_vec(event)
+        .map_err(|err| format!("failed to serialize event for its ID: {err}"))?;
+    Ok(sha256_hex(&canonical_event))
+}
+
+/// Identify the canonical source artifact backing an event. This uses the
+/// actual source transcript/report path, never Hindsight's disposable SQLite
+/// index. `raw_ref` itself remains unchanged as the exact original path and
+/// record line pointer.
+fn artifact_identity(raw_path: &str) -> Result<ArtifactIdentity, String> {
+    let canonical = std::fs::canonicalize(raw_path)
+        .map_err(|err| format!("cannot canonicalize raw source artifact {raw_path:?}: {err}"))?;
+    let contents = std::fs::read(&canonical).map_err(|err| {
+        format!(
+            "cannot read raw source artifact {}: {err}",
+            canonical.display()
+        )
+    })?;
+    Ok(ArtifactIdentity {
+        path: canonical.to_string_lossy().into_owned(),
+        sha256: sha256_hex(&contents),
+    })
+}
+
+fn event_envelope(event: &Event) -> Result<EventEnvelopeV2<'_>, String> {
+    Ok(EventEnvelopeV2 {
+        schema: EventStreamSchema::V2.tag(),
+        event_id: event_id(event)?,
+        event,
+        artifact: artifact_identity(&event.raw_ref.path)?,
+    })
+}
+
+/// SHA-256 implemented locally to preserve the crate's standard-library-only
+/// dependency boundary while keeping stdout artifact hashes portable.
+fn sha256_hex(input: &[u8]) -> String {
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut state = INITIAL;
+    for chunk in padded.chunks_exact(64) {
+        let mut words = [0_u32; 64];
+        for (index, word) in words.iter_mut().take(16).enumerate() {
+            let start = index * 4;
+            *word = u32::from_be_bytes(chunk[start..start + 4].try_into().expect("four bytes"));
+        }
+        for index in 16..64 {
+            let small_sigma0 = words[index - 15].rotate_right(7)
+                ^ words[index - 15].rotate_right(18)
+                ^ (words[index - 15] >> 3);
+            let small_sigma1 = words[index - 2].rotate_right(17)
+                ^ words[index - 2].rotate_right(19)
+                ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(small_sigma0)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(small_sigma1);
+        }
+
+        let mut working = state;
+        for (index, constant) in K.iter().enumerate() {
+            let big_sigma1 = working[4].rotate_right(6)
+                ^ working[4].rotate_right(11)
+                ^ working[4].rotate_right(25);
+            let choice = (working[4] & working[5]) ^ ((!working[4]) & working[6]);
+            let temporary1 = working[7]
+                .wrapping_add(big_sigma1)
+                .wrapping_add(choice)
+                .wrapping_add(*constant)
+                .wrapping_add(words[index]);
+            let big_sigma0 = working[0].rotate_right(2)
+                ^ working[0].rotate_right(13)
+                ^ working[0].rotate_right(22);
+            let majority = (working[0] & working[1])
+                ^ (working[0] & working[2])
+                ^ (working[1] & working[2]);
+            let temporary2 = big_sigma0.wrapping_add(majority);
+
+            working[7] = working[6];
+            working[6] = working[5];
+            working[5] = working[4];
+            working[4] = working[3].wrapping_add(temporary1);
+            working[3] = working[2];
+            working[2] = working[1];
+            working[1] = working[0];
+            working[0] = temporary1.wrapping_add(temporary2);
+        }
+
+        for (state_word, working_word) in state.iter_mut().zip(working) {
+            *state_word = state_word.wrapping_add(working_word);
+        }
+    }
+
+    state
+        .iter()
+        .map(|word| format!("{word:08x}"))
+        .collect()
 }
 
 /// Keep only events at or after `cutoff` (UTC epoch seconds), same
@@ -457,11 +648,15 @@ enum EventsWriteOutcome {
 /// (unlike `println!`, which panics on a write error) returns that `Result`,
 /// so we can treat a closed reader as a clean exit instead of a panic —
 /// which matters doubly here since this crate builds with `panic = "abort"`.
-fn write_events<W: Write>(events: &[Event], out: &mut W) -> EventsWriteOutcome {
+fn write_events<W: Write>(
+    events: &[Event],
+    schema: EventStreamSchema,
+    out: &mut W,
+) -> EventsWriteOutcome {
     for event in events {
-        let line = match serde_json::to_string(event) {
+        let line = match serialize_event(event, schema) {
             Ok(line) => line,
-            Err(e) => return EventsWriteOutcome::Failed(format!("failed to serialize event: {e}")),
+            Err(e) => return EventsWriteOutcome::Failed(e),
         };
         if let Err(err) = writeln!(out, "{line}") {
             return if err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -475,6 +670,19 @@ fn write_events<W: Write>(events: &[Event], out: &mut W) -> EventsWriteOutcome {
         Ok(()) => EventsWriteOutcome::Done,
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => EventsWriteOutcome::BrokenPipe,
         Err(err) => EventsWriteOutcome::Failed(format!("failed to flush stdout: {err}")),
+    }
+}
+
+fn serialize_event(event: &Event, schema: EventStreamSchema) -> Result<String, String> {
+    match schema {
+        EventStreamSchema::V1 => {
+            serde_json::to_string(event).map_err(|err| format!("failed to serialize event: {err}"))
+        }
+        EventStreamSchema::V2 => {
+            let envelope = event_envelope(event)?;
+            serde_json::to_string(&envelope)
+                .map_err(|err| format!("failed to serialize event envelope: {err}"))
+        }
     }
 }
 
@@ -553,7 +761,10 @@ mod tests {
             },
             usage: Usage::default(),
             raw_ref: RawRef {
-                path: "p".to_string(),
+                path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/claude-code/parent.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
                 line: 1,
             },
         }
@@ -723,7 +934,7 @@ mod tests {
             sample_event(Source::Codex, "t2", ""),
         ];
         let mut buf: Vec<u8> = Vec::new();
-        let outcome = write_events(&events, &mut buf);
+        let outcome = write_events(&events, EventStreamSchema::V2, &mut buf);
         assert_eq!(outcome, EventsWriteOutcome::Done);
 
         let text = String::from_utf8(buf).expect("utf8 output");
@@ -731,8 +942,13 @@ mod tests {
         assert_eq!(lines.len(), 2, "one line per event");
         for line in &lines {
             let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-            assert!(v.get("ts").is_some());
-            assert!(v["raw_ref"].get("path").is_some(), "raw_ref must survive to the wire");
+            assert_eq!(v["schema"], "hindsight/event@2");
+            assert!(v["event"].get("ts").is_some());
+            assert!(
+                v["event"]["raw_ref"].get("path").is_some(),
+                "raw_ref must survive to the wire"
+            );
+            assert!(v["artifact"]["sha256"].as_str().is_some());
         }
     }
 
@@ -747,14 +963,14 @@ mod tests {
         // the pipe (e.g. `| head -1`) — the point of this test is that no
         // panic occurs and the outcome is BrokenPipe, not Failed.
         let mut sink = BrokenPipeAfter { allowed: 1, seen: 0 };
-        let outcome = write_events(&events, &mut sink);
+        let outcome = write_events(&events, EventStreamSchema::V2, &mut sink);
         assert_eq!(outcome, EventsWriteOutcome::BrokenPipe);
     }
 
     #[test]
     fn write_events_on_empty_input_is_done_not_broken_pipe() {
         let mut buf: Vec<u8> = Vec::new();
-        let outcome = write_events(&[], &mut buf);
+        let outcome = write_events(&[], EventStreamSchema::V2, &mut buf);
         assert_eq!(outcome, EventsWriteOutcome::Done);
         assert!(buf.is_empty());
     }
@@ -801,19 +1017,23 @@ mod tests {
         redact_tool_input(&mut events);
 
         let mut buf: Vec<u8> = Vec::new();
-        let outcome = write_events(&events, &mut buf);
+        let outcome = write_events(&events, EventStreamSchema::V2, &mut buf);
         assert_eq!(outcome, EventsWriteOutcome::Done);
         let text = String::from_utf8(buf).expect("utf8 output");
         let mut saw_commit_message = false;
         for line in text.lines() {
             let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-            if v["kind"] == "commit_evidence" {
-                if !v["tool"]["input_summary"].as_str().unwrap_or_default().is_empty() {
+            if v["event"]["kind"] == "commit_evidence" {
+                if !v["event"]["tool"]["input_summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+                {
                     saw_commit_message = true;
                 }
             } else {
                 assert_eq!(
-                    v["tool"]["input_summary"], "",
+                    v["event"]["tool"]["input_summary"], "",
                     "non-commit_evidence input_summary must still be redacted: {line}"
                 );
             }
