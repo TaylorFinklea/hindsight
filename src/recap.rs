@@ -1164,6 +1164,80 @@ mod tests {
         fs::remove_dir_all(&root).expect("remove fixture root");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn collect_events_keeps_readable_sibling_when_discovery_child_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PermissionGuard {
+            path: PathBuf,
+            mode: u32,
+        }
+
+        impl Drop for PermissionGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "hindsight-discovery-gap-{}",
+            std::process::id()
+        ));
+        let codex_root = root.join("codex");
+        let blocked = codex_root.join("blocked");
+        fs::create_dir_all(&blocked).expect("create discovery fixture");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/session.jsonl"),
+            codex_root.join("readable.jsonl"),
+        )
+        .expect("copy readable sibling");
+
+        let original_mode = fs::metadata(&blocked)
+            .expect("stat blocked discovery child")
+            .permissions()
+            .mode();
+        fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
+            .expect("make discovery child unreadable");
+        let permission_guard = PermissionGuard {
+            path: blocked.clone(),
+            mode: original_mode,
+        };
+
+        let missing = root.join("missing");
+        let roots = RecapRoots {
+            claude_code: missing.clone(),
+            codex: codex_root,
+            pi_sessions: missing.clone(),
+            pi_observability: missing.clone(),
+            agy: missing.clone(),
+            harness_deck: missing.clone(),
+            beads: missing,
+        };
+        let (events, gaps) = collect_events(&roots);
+
+        assert!(
+            events.iter().any(|event| {
+                event.source == Source::Codex && event.session_id == "session-fixture-codex"
+            }),
+            "readable sibling transcript must survive an unreadable discovery child"
+        );
+        assert!(
+            gaps.iter().any(|gap| {
+                gap.source == Some(Source::Codex)
+                    && gap.detail.contains("unreadable discovery path")
+                    && gap.detail.contains(&blocked.display().to_string())
+            }),
+            "unreadable discovery child must produce a scoped Codex gap"
+        );
+
+        drop(permission_guard);
+        fs::remove_dir_all(&root).expect("remove discovery fixture");
+    }
+
     #[test]
     fn resolve_cutoff_matches_manual_parse_cutoff_plus_system_time_to_epoch() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(
