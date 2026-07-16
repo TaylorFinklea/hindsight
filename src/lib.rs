@@ -10,6 +10,7 @@ pub mod event;
 pub mod gaps;
 pub mod recap;
 pub mod sources;
+pub mod store;
 
 pub use event::{Agent, Event, EventKind, RawRef, Repo, Source, Tool, Usage};
 pub use gaps::{GapCode, GapLevel, GapNote};

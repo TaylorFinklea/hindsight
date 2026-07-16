@@ -9,6 +9,7 @@
 //! aggregating them — a pure read with zero side effects (no report written).
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -16,17 +17,22 @@ use crate::config::{self, Since};
 use hindsight::event::{Event, EventKind, Source};
 use hindsight::gaps::GapCode;
 use hindsight::recap::RecapRoots;
+use hindsight::store::{IntegrityCheck, Store};
 
 const USAGE: &str = "usage: hindsight [--version] [--help] recap --since <RFC3339|24h|7d>
        hindsight events --since <RFC3339|24h|7d> [--source <name>] [--unsafe-include-tool-input]
+       hindsight db integrity-check [--path <database>]
+       hindsight db rebuild [--path <database>]
 
 Subcommands:
   recap    Discover the wired sources, tally events, write a harness-deck report, print its path.
   events   Stream normalized events as JSONL on stdout, one Event per line. Pure read: no report is written.
+  db       Manage the rebuildable derived SQLite index. Defaults to ~/.local/share/hindsight/hindsight.sqlite3.
 
 Options:
   --since <value>                 Required by recap and events. RFC3339 timestamp or relative duration (<N>h|<N>d|<N>m).
   --source <name>                 events only. Filter to one source: claude-code|codex|pi-session|pi-observability|guardian|agy|harness-deck|beads.
+  --path <database>               db only. Override the default derived SQLite database path.
   --unsafe-include-tool-input     events only. Include tool.input_summary verbatim for every event kind. Without this flag, input_summary is still redacted-by-risk: commit_evidence keeps its commit message (already public in `git log`; zero incremental disclosure), but every other kind (raw shell commands, prompts, file content) is cleared because it may hold a secret. Prints a warning to stderr.
   --version                       Print the hindsight version.
   --help                          Print this message.";
@@ -50,12 +56,98 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Some("recap") => run_recap(&mut it),
         Some("events") => run_events(&mut it),
+        Some("db") => run_db(&mut it),
         Some(cmd) => {
             eprintln!("unknown subcommand: {cmd}");
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DbCommand {
+    IntegrityCheck(PathBuf),
+    Rebuild(PathBuf),
+}
+
+fn run_db(it: &mut std::vec::IntoIter<String>) -> ExitCode {
+    let command = match parse_db_command(it) {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("db: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        DbCommand::IntegrityCheck(path) => match Store::integrity_check(&path) {
+            Ok(IntegrityCheck::Ok) => {
+                println!(
+                    "hindsight: database integrity check passed: {}",
+                    path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(IntegrityCheck::Corrupt(messages)) => {
+                eprintln!("db: integrity check failed for {}", path.display());
+                for message in messages {
+                    eprintln!("  {message}");
+                }
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("db: integrity check error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        DbCommand::Rebuild(path) => match Store::rebuild(&path) {
+            Ok(_) => {
+                println!("hindsight: rebuilt derived database: {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("db: rebuild failed: {err}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+fn parse_db_command(it: &mut std::vec::IntoIter<String>) -> std::result::Result<DbCommand, String> {
+    let Some(action) = it.next() else {
+        return Err("expected integrity-check or rebuild".to_string());
+    };
+    let mut path: Option<PathBuf> = None;
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--path" => {
+                let Some(value) = it.next() else {
+                    return Err("--path requires a value".to_string());
+                };
+                path = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("unknown db argument: {other}")),
+        }
+    }
+    let path = match path {
+        Some(path) => path,
+        None => default_store_path()?,
+    };
+    match action.as_str() {
+        "integrity-check" => Ok(DbCommand::IntegrityCheck(path)),
+        "rebuild" => Ok(DbCommand::Rebuild(path)),
+        other => Err(format!("unknown db command: {other}")),
+    }
+}
+
+fn default_store_path() -> std::result::Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "HOME is not set; pass --path to choose a database explicitly".to_string()
+        })?;
+    Ok(PathBuf::from(home).join(".local/share/hindsight/hindsight.sqlite3"))
 }
 
 fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
@@ -374,6 +466,37 @@ mod tests {
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
         }
+    }
+
+    #[test]
+    fn db_command_parses_integrity_check_and_rebuild_with_explicit_paths() {
+        let integrity = parse_db_command(
+            &mut vec![
+                "integrity-check".to_string(),
+                "--path".to_string(),
+                "/tmp/check.sqlite3".to_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("parse integrity check");
+        assert_eq!(
+            integrity,
+            DbCommand::IntegrityCheck(PathBuf::from("/tmp/check.sqlite3"))
+        );
+
+        let rebuild = parse_db_command(
+            &mut vec![
+                "rebuild".to_string(),
+                "--path".to_string(),
+                "/tmp/rebuild.sqlite3".to_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("parse rebuild");
+        assert_eq!(
+            rebuild,
+            DbCommand::Rebuild(PathBuf::from("/tmp/rebuild.sqlite3"))
+        );
     }
 
     fn sample_event(source: Source, ts: &str, input_summary: &str) -> Event {
