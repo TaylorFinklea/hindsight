@@ -65,15 +65,15 @@ pub struct ConductorAttempt {
     pub verifier_ref: Option<String>,
     /// Reviewer result reference.
     pub reviewer_ref: Option<String>,
-    /// Provider-reported input tokens.
+    /// Optional scorecard input tokens; not carried by `conductor/event@1`.
     pub input_tokens: Option<i64>,
-    /// Provider-reported output tokens.
+    /// Optional scorecard output tokens; not carried by `conductor/event@1`.
     pub output_tokens: Option<i64>,
-    /// Provider-reported cost as a decimal string.
+    /// Optional scorecard cost; not carried by `conductor/event@1`.
     pub cost_usd: Option<String>,
-    /// Optional task tier dimension.
+    /// Optional task tier dimension; not carried by `conductor/event@1`.
     pub task_tier: Option<String>,
-    /// Optional task complexity dimension.
+    /// Optional task complexity dimension; not carried by `conductor/event@1`.
     pub complexity: Option<String>,
 }
 
@@ -188,13 +188,6 @@ struct Manifest {
     outcome: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-struct Usage {
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    cost_usd: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 struct RunEvent {
     event_id: String,
@@ -208,10 +201,6 @@ struct RunEvent {
     #[serde(default)]
     artifact_refs: Vec<ArtifactRef>,
     outcome: Option<String>,
-    #[serde(default)]
-    usage: Usage,
-    task_tier: Option<String>,
-    complexity: Option<String>,
 }
 
 struct AttemptBuilder {
@@ -425,7 +414,6 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
             ));
         }
         validate_target(&event.target, &events_path, line_number, &mut result.gaps);
-        validate_usage(&event.usage, &events_path, line_number, &mut result.gaps);
         if matches!(event.kind.as_str(), "verify_finished" | "review_finished")
             && event.outcome.as_deref().is_none_or(str::is_empty)
         {
@@ -606,6 +594,7 @@ fn derive_attempts(
     let mut active = HashMap::<String, usize>::new();
     for (event, line) in events {
         let profile = event.profile_id.clone();
+        let mut artifact_attempt = None;
         if event.kind == "attempt_started" {
             let Some(profile_id) = profile.clone() else {
                 result.gaps.push(gap(
@@ -634,34 +623,23 @@ fn derive_attempts(
                     outcome: event.outcome.clone(),
                     verifier_ref: None,
                     reviewer_ref: None,
-                    input_tokens: event.usage.input_tokens,
-                    output_tokens: event.usage.output_tokens,
-                    cost_usd: event.usage.cost_usd.clone(),
-                    task_tier: event.task_tier.clone(),
-                    complexity: event.complexity.clone(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
+                    task_tier: None,
+                    complexity: None,
                 },
             });
             active.insert(profile_id, builders.len() - 1);
+            artifact_attempt = builders.last().map(|builder| builder.attempt.id.clone());
         } else if let Some(profile_id) = profile {
             let index = active.get(&profile_id).copied();
             match event.kind.as_str() {
                 "attempt_finished" => {
                     if let Some(index) = index {
+                        artifact_attempt = Some(builders[index].attempt.id.clone());
                         builders[index].attempt.completed_at = Some(event.ts.clone());
                         builders[index].attempt.outcome.clone_from(&event.outcome);
-                        builders[index].attempt.input_tokens = event
-                            .usage
-                            .input_tokens
-                            .or(builders[index].attempt.input_tokens);
-                        builders[index].attempt.output_tokens = event
-                            .usage
-                            .output_tokens
-                            .or(builders[index].attempt.output_tokens);
-                        builders[index].attempt.cost_usd = event
-                            .usage
-                            .cost_usd
-                            .clone()
-                            .or_else(|| builders[index].attempt.cost_usd.clone());
                         active.remove(&profile_id);
                     } else {
                         result.gaps.push(gap(
@@ -672,27 +650,72 @@ fn derive_attempts(
                     }
                 }
                 "verify_finished" => {
-                    if let Some(index) = index {
-                        builders[index].attempt.verifier_ref.clone_from(&event.outcome);
+                    if let Some(index) =
+                        index.or_else(|| latest_attempt(&builders, Some(profile_id.as_str())))
+                    {
+                        artifact_attempt = Some(builders[index].attempt.id.clone());
+                        builders[index]
+                            .attempt
+                            .verifier_ref
+                            .clone_from(&event.outcome);
+                    } else {
+                        result.gaps.push(gap(
+                            &run_dir.join("events.jsonl"),
+                            *line,
+                            format!("verify_finished has no attempt for profile_id {profile_id:?}"),
+                        ));
                     }
                 }
                 "review_finished" => {
-                    if let Some(index) = index {
-                        builders[index].attempt.reviewer_ref.clone_from(&event.outcome);
+                    if let Some(index) = index
+                        .or_else(|| latest_attempt(&builders, Some(profile_id.as_str())))
+                        .or_else(|| latest_attempt(&builders, None))
+                    {
+                        artifact_attempt = Some(builders[index].attempt.id.clone());
+                        builders[index]
+                            .attempt
+                            .reviewer_ref
+                            .clone_from(&event.outcome);
+                    } else {
+                        result.gaps.push(gap(
+                            &run_dir.join("events.jsonl"),
+                            *line,
+                            "review_finished has no attempt",
+                        ));
                     }
                 }
                 _ => {}
             }
+        } else if matches!(event.kind.as_str(), "attempt_finished") {
+            result.gaps.push(gap(
+                &run_dir.join("events.jsonl"),
+                *line,
+                "attempt_finished is missing profile_id",
+            ));
         } else if matches!(event.kind.as_str(), "verify_finished" | "review_finished") {
-            if let Some(builder) = builders.last_mut() {
+            if let Some(index) = latest_attempt(&builders, None) {
+                artifact_attempt = Some(builders[index].attempt.id.clone());
                 if event.kind == "verify_finished" {
-                    builder.attempt.verifier_ref.clone_from(&event.outcome);
+                    builders[index]
+                        .attempt
+                        .verifier_ref
+                        .clone_from(&event.outcome);
                 } else {
-                    builder.attempt.reviewer_ref.clone_from(&event.outcome);
+                    builders[index]
+                        .attempt
+                        .reviewer_ref
+                        .clone_from(&event.outcome);
                 }
+            } else {
+                result.gaps.push(gap(
+                    &run_dir.join("events.jsonl"),
+                    *line,
+                    format!("{} has no attempt", event.kind),
+                ));
             }
         }
-        if let Some(profile_id) = event.profile_id.as_deref()
+        if matches!(event.kind.as_str(), "attempt_started" | "attempt_finished")
+            && let Some(profile_id) = event.profile_id.as_deref()
             && !manifest
                 .approved_profiles
                 .profiles
@@ -711,7 +734,7 @@ fn derive_attempts(
                 .iter()
                 .any(|item| item.path == artifact.path && item.content_hash == artifact.sha256)
             {
-                let attempt_id = builders.last().map(|builder| builder.attempt.id.clone());
+                let attempt_id = artifact_attempt.clone();
                 let kind = artifact_kind(&artifact.path);
                 result.artifacts.push(ConductorArtifact {
                     id: artifact_id(&manifest.run_id, attempt_id.as_deref(), &kind, artifact),
@@ -736,27 +759,21 @@ fn derive_attempts(
         .collect();
 }
 
+fn latest_attempt(builders: &[AttemptBuilder], profile_id: Option<&str>) -> Option<usize> {
+    builders
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, builder)| profile_id.is_none_or(|profile| builder.attempt.profile_id == profile))
+        .map(|(index, _)| index)
+}
+
 fn validate_target(target: &Target, path: &Path, line: u64, gaps: &mut Vec<ConductorGap>) {
     if target.repo.trim().is_empty() {
         gaps.push(gap(path, line, "target repo must not be empty"));
     }
     if target.bead.as_deref().is_some_and(|bead| bead.trim().is_empty()) {
         gaps.push(gap(path, line, "target bead must not be empty"));
-    }
-}
-
-fn validate_usage(usage: &Usage, path: &Path, line: u64, gaps: &mut Vec<ConductorGap>) {
-    if usage.input_tokens.is_some_and(|tokens| tokens < 0)
-        || usage.output_tokens.is_some_and(|tokens| tokens < 0)
-    {
-        gaps.push(gap(path, line, "usage token counts must not be negative"));
-    }
-    if usage
-        .cost_usd
-        .as_deref()
-        .is_some_and(|cost| cost.trim().is_empty())
-    {
-        gaps.push(gap(path, line, "usage cost_usd must not be empty"));
     }
 }
 
@@ -962,6 +979,53 @@ mod tests {
         let invalid = parse_run_dir(&fixture_run("schema-invalid-20260716"));
         assert!(invalid.run.is_none());
         assert!(invalid.gaps.iter().any(|gap| gap.reason.contains("unknown schema")));
+
+        let complete = parse_run_dir(&fixture_run("complete-20260716"));
+        let attempt = complete.attempts.first().expect("complete attempt");
+        assert_eq!(attempt.verifier_ref.as_deref(), Some("passed"));
+        assert_eq!(attempt.input_tokens, None);
+        assert_eq!(attempt.task_tier, None);
+    }
+
+    #[test]
+    fn conductor_source_matches_post_attempt_verifier_and_external_reviewer_profiles() {
+        let (parent, root) = copied_fixture("resumed-20260716", "real-event-profiles");
+        let mut lines = fs::read_to_string(root.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let verify = lines[5]
+            .replace(
+                "\"kind\":\"review_finished\"",
+                "\"kind\":\"verify_finished\"",
+            )
+            .replace("\"profile_id\":null", "\"profile_id\":\"profile-b\"")
+            .replace("\"outcome\":\"accepted\"", "\"outcome\":\"passed\"");
+        let review = lines[6]
+            .replace("\"kind\":\"run_finished\"", "\"kind\":\"review_finished\"")
+            .replace(
+                "\"profile_id\":null",
+                "\"profile_id\":\"independent-reviewer\"",
+            )
+            .replace("\"outcome\":\"passed\"", "\"outcome\":\"valid\"");
+        let finish = lines[6]
+            .replace("000007", "000008")
+            .replace("\"seq\":7", "\"seq\":8");
+        lines.truncate(5);
+        lines.extend([verify, review, finish]);
+        fs::write(root.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let result = parse_run_dir(&root);
+        assert!(result.gaps.is_empty(), "{:?}", result.gaps);
+        let candidate = result
+            .attempts
+            .iter()
+            .find(|attempt| attempt.profile_id == "profile-b")
+            .expect("arena candidate");
+        assert_eq!(candidate.verifier_ref.as_deref(), Some("passed"));
+        assert_eq!(candidate.reviewer_ref.as_deref(), Some("valid"));
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
