@@ -50,11 +50,11 @@ pub enum EventKind {
     ToolResult,
     /// A `git commit` execution was observed — load-bearing for provenance.
     CommitEvidence,
-    /// A policy decision (guardian / warden).
+    /// A policy decision (guardian / cautionlight).
     Decision,
     /// Token / cost accounting event.
     Usage,
-    /// Provider quota window event (bursar feed).
+    /// Provider quota window event (musterroll feed).
     Quota,
     /// A harness-deck report was published.
     Report,

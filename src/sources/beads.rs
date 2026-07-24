@@ -303,7 +303,7 @@ mod tests {
     fn discover_interactions_files_ignores_nested_fixture_beads_dirs() {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "hindsight-beads-discovery-{}-{sequence}",
+            "afterfact-beads-discovery-{}-{sequence}",
             std::process::id()
         ));
         let direct = root.join("repo-a/.beads/interactions.jsonl");
@@ -323,7 +323,7 @@ mod tests {
     fn discover_interactions_files_treats_empty_beads_repo_as_repo_not_workspace() {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "hindsight-beads-empty-repo-{}-{sequence}",
+            "afterfact-beads-empty-repo-{}-{sequence}",
             std::process::id()
         ));
         let nested = root.join("child/.beads/interactions.jsonl");
