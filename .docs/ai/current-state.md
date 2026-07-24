@@ -1,13 +1,12 @@
 # Current State
 
-Branch: `main` — local/unpushed; Conductor-core Wave 0.
+Branch: `feat/four-tool-clean-rename` — local/unpushed.
 
 ## Plan
 
-- [x] `hindsight-d96`: regression-first wire AGY, Beads, and harness-deck roots
-      through `collect_events` and both CLIs; correct the stale source gap.
-      Verify: `cargo test && hindsight events --source beads --since 24h`
-      (170 tests; 23 live Beads events).
+- [x] Clean source cutover: package/bin/config/env/report/event identity is Afterfact.
+- [x] Active orchestration ingest consumes only `undertake/run@2` and `undertake/event@2`.
+- [x] Explicit copy migration preserves legacy database rows and source bytes while changing only application ownership.
 
 ## Blockers
 

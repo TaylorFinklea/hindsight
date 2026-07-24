@@ -1,18 +1,18 @@
 [package]
-name = "hindsight"
+name = "afterfact"
 version = "0.1.0"
 edition = "2024"
-description = "Fleet flight recorder: recap over Claude Code, pi, Codex, agy transcripts"
+description = "Fleet flight recorder: evidence and recap over agent transcripts and Undertake runs"
 license = "MIT"
 rust-version = "1.85"
 publish = false
 
 [lib]
-name = "hindsight"
+name = "afterfact"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hindsight"
+name = "afterfact"
 path = "src/main.rs"
 
 [dependencies]

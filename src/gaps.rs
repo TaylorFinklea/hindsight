@@ -135,7 +135,7 @@ pub fn fixed_ledger() -> Vec<GapNote> {
             code: GapCode::CodexSqlite,
             source: Some(Source::Codex),
             title: "codex sqlite stores: unexplored".to_string(),
-            detail: "`~/.codex/logs_2.sqlite` (and any sibling sqlite stores) are unexplored and may duplicate or extend the rollout JSONL hindsight parses; flagged, not parsed in v1.".to_string(),
+            detail: "`~/.codex/logs_2.sqlite` (and any sibling sqlite stores) are unexplored and may duplicate or extend the rollout JSONL Afterfact parses; flagged, not parsed in v1.".to_string(),
             level: GapLevel::Info,
             raw_ref: None,
         },

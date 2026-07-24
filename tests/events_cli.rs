@@ -11,7 +11,7 @@ fn fixture_root(name: &str) -> PathBuf {
 }
 
 fn events_for(source: &str, override_name: &str, root: PathBuf) -> Vec<Value> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hindsight"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_afterfact"));
     command
         .args([
             "events",
@@ -22,21 +22,21 @@ fn events_for(source: &str, override_name: &str, root: PathBuf) -> Vec<Value> {
         ])
         .env("HOME", fixture_root("empty-home"));
     for name in [
-        "HINDSIGHT_CLAUDE_HOME",
-        "HINDSIGHT_PI_SESSIONS_HOME",
+        "AFTERFACT_CLAUDE_HOME",
+        "AFTERFACT_PI_SESSIONS_HOME",
         "PI_OBSERVABILITY_DIR",
-        "HINDSIGHT_PI_OBSERVABILITY_HOME",
-        "HINDSIGHT_CODEX_HOME",
-        "HINDSIGHT_GEMINI_HOME",
-        "HINDSIGHT_HARNESS_DECK_HOME",
-        "HINDSIGHT_BEADS_HOME",
+        "AFTERFACT_PI_OBSERVABILITY_HOME",
+        "AFTERFACT_CODEX_HOME",
+        "AFTERFACT_GEMINI_HOME",
+        "AFTERFACT_HARNESS_DECK_HOME",
+        "AFTERFACT_BEADS_HOME",
     ] {
         command.env_remove(name);
     }
     let output = command
         .env(override_name, root)
         .output()
-        .expect("run hindsight events");
+        .expect("run afterfact events");
 
     assert_eq!(
         output.status.code(),
@@ -59,12 +59,10 @@ fn events_for(source: &str, override_name: &str, root: PathBuf) -> Vec<Value> {
         "{source} fixture root emitted no events"
     );
     assert!(
-        events
-            .iter()
-            .all(|event| {
-                event["schema"] == "hindsight/event@2"
-                    && event["event"]["source"].as_str() == Some(source)
-            }),
+        events.iter().all(|event| {
+            event["schema"] == "afterfact/event@2"
+                && event["event"]["source"].as_str() == Some(source)
+        }),
         "{source} filter emitted another source: {events:?}"
     );
     events
@@ -72,46 +70,46 @@ fn events_for(source: &str, override_name: &str, root: PathBuf) -> Vec<Value> {
 
 #[test]
 fn events_cli_emits_every_advertised_secondary_source_from_fixture_roots() {
-    events_for("agy", "HINDSIGHT_GEMINI_HOME", fixture_root("agy"));
+    events_for("agy", "AFTERFACT_GEMINI_HOME", fixture_root("agy"));
     events_for(
         "harness-deck",
-        "HINDSIGHT_HARNESS_DECK_HOME",
+        "AFTERFACT_HARNESS_DECK_HOME",
         fixture_root("harness-deck"),
     );
-    events_for("beads", "HINDSIGHT_BEADS_HOME", fixture_root("beads"));
+    events_for("beads", "AFTERFACT_BEADS_HOME", fixture_root("beads"));
 }
 
 #[test]
 fn events_cli_streams_all_fixture_roots_as_redacted_jsonl() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hindsight"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_afterfact"));
     command
         .args(["events", "--since", "2020-01-01T00:00:00Z"])
         .env("HOME", fixture_root("empty-home"));
     for name in [
-        "HINDSIGHT_CLAUDE_HOME",
-        "HINDSIGHT_PI_SESSIONS_HOME",
+        "AFTERFACT_CLAUDE_HOME",
+        "AFTERFACT_PI_SESSIONS_HOME",
         "PI_OBSERVABILITY_DIR",
-        "HINDSIGHT_PI_OBSERVABILITY_HOME",
-        "HINDSIGHT_CODEX_HOME",
-        "HINDSIGHT_GEMINI_HOME",
-        "HINDSIGHT_HARNESS_DECK_HOME",
-        "HINDSIGHT_BEADS_HOME",
+        "AFTERFACT_PI_OBSERVABILITY_HOME",
+        "AFTERFACT_CODEX_HOME",
+        "AFTERFACT_GEMINI_HOME",
+        "AFTERFACT_HARNESS_DECK_HOME",
+        "AFTERFACT_BEADS_HOME",
     ] {
         command.env_remove(name);
     }
     command
-        .env("HINDSIGHT_CLAUDE_HOME", fixture_root("claude-code"))
-        .env("HINDSIGHT_PI_SESSIONS_HOME", fixture_root("pi-session"))
+        .env("AFTERFACT_CLAUDE_HOME", fixture_root("claude-code"))
+        .env("AFTERFACT_PI_SESSIONS_HOME", fixture_root("pi-session"))
         .env(
-            "HINDSIGHT_PI_OBSERVABILITY_HOME",
+            "AFTERFACT_PI_OBSERVABILITY_HOME",
             fixture_root("pi-observability"),
         )
-        .env("HINDSIGHT_CODEX_HOME", fixture_root("codex"))
-        .env("HINDSIGHT_GEMINI_HOME", fixture_root("agy"))
-        .env("HINDSIGHT_HARNESS_DECK_HOME", fixture_root("harness-deck"))
-        .env("HINDSIGHT_BEADS_HOME", fixture_root("beads"));
+        .env("AFTERFACT_CODEX_HOME", fixture_root("codex"))
+        .env("AFTERFACT_GEMINI_HOME", fixture_root("agy"))
+        .env("AFTERFACT_HARNESS_DECK_HOME", fixture_root("harness-deck"))
+        .env("AFTERFACT_BEADS_HOME", fixture_root("beads"));
 
-    let output = command.output().expect("run hindsight events");
+    let output = command.output().expect("run afterfact events");
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -169,7 +167,7 @@ fn events_cli_streams_all_fixture_roots_as_redacted_jsonl() {
 
 #[test]
 fn event_stream_defaults_to_v2_with_exact_raw_artifact_identity() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hindsight"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_afterfact"));
     command
         .args([
             "events",
@@ -179,21 +177,21 @@ fn event_stream_defaults_to_v2_with_exact_raw_artifact_identity() {
             "claude-code",
         ])
         .env("HOME", fixture_root("empty-home"))
-        .env("HINDSIGHT_CLAUDE_HOME", fixture_root("claude-code"));
+        .env("AFTERFACT_CLAUDE_HOME", fixture_root("claude-code"));
     for name in [
-        "HINDSIGHT_PI_SESSIONS_HOME",
+        "AFTERFACT_PI_SESSIONS_HOME",
         "PI_OBSERVABILITY_DIR",
-        "HINDSIGHT_PI_OBSERVABILITY_HOME",
-        "HINDSIGHT_CODEX_HOME",
-        "HINDSIGHT_GEMINI_HOME",
-        "HINDSIGHT_HARNESS_DECK_HOME",
-        "HINDSIGHT_BEADS_HOME",
+        "AFTERFACT_PI_OBSERVABILITY_HOME",
+        "AFTERFACT_CODEX_HOME",
+        "AFTERFACT_GEMINI_HOME",
+        "AFTERFACT_HARNESS_DECK_HOME",
+        "AFTERFACT_BEADS_HOME",
     ] {
         command.env_remove(name);
     }
 
-    let output = command.output().expect("run hindsight events");
-    let repeat_output = command.output().expect("repeat hindsight events");
+    let output = command.output().expect("run afterfact events");
+    let repeat_output = command.output().expect("repeat afterfact events");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(repeat_output.status.code(), Some(1));
 
@@ -229,7 +227,7 @@ fn event_stream_defaults_to_v2_with_exact_raw_artifact_identity() {
         })
         .expect("repeated parent fixture session-start event");
 
-    assert_eq!(envelope["schema"], "hindsight/event@2");
+    assert_eq!(envelope["schema"], "afterfact/event@2");
     assert!(
         envelope["event_id"]
             .as_str()
@@ -250,63 +248,31 @@ fn event_stream_defaults_to_v2_with_exact_raw_artifact_identity() {
     assert!(
         !envelope["artifact"]["path"]
             .as_str()
-            .is_some_and(|path| path.ends_with("hindsight.sqlite3")),
+            .is_some_and(|path| path.ends_with("afterfact.sqlite3")),
         "the envelope must identify the raw source artifact, never the derived index"
     );
 }
 
-/// TEMPORARY: remove this v1 compatibility coverage once every stream
-/// consumer has migrated to the default `hindsight/event@2` envelope.
-#[test]
-fn event_stream_can_request_temporary_v1_compatibility() {
-    let output = Command::new(env!("CARGO_BIN_EXE_hindsight"))
-        .args([
-            "events",
-            "--since",
-            "2020-01-01T00:00:00Z",
-            "--schema",
-            "hindsight/event@1",
-            "--source",
-            "claude-code",
-        ])
-        .env("HOME", fixture_root("empty-home"))
-        .env("HINDSIGHT_CLAUDE_HOME", fixture_root("claude-code"))
-        .output()
-        .expect("run v1 compatibility stream");
-
-    assert_eq!(output.status.code(), Some(1));
-    let event: Value = serde_json::from_str(
-        String::from_utf8(output.stdout)
-            .expect("events stdout is UTF-8")
-            .lines()
-            .next()
-            .expect("fixture stream emits an event"),
-    )
-    .expect("v1 event is JSON");
-    assert_eq!(event["source"], "claude-code");
-    assert!(event.get("schema").is_none(), "v1 remains the bare event shape");
-}
-
 #[test]
 fn event_stream_rejects_unknown_schema_and_source_filter() {
-    let unknown_schema = Command::new(env!("CARGO_BIN_EXE_hindsight"))
+    let unknown_schema = Command::new(env!("CARGO_BIN_EXE_afterfact"))
         .args([
             "events",
             "--since",
             "2020-01-01T00:00:00Z",
             "--schema",
-            "hindsight/event@999",
+            "afterfact/event@999",
         ])
         .output()
         .expect("run unknown schema");
     assert_eq!(unknown_schema.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&unknown_schema.stderr).contains("unknown --schema"),
+        String::from_utf8_lossy(&unknown_schema.stderr).contains("unknown argument: --schema"),
         "unknown schemas must fail visibly"
     );
     assert!(unknown_schema.stdout.is_empty());
 
-    let unknown_source = Command::new(env!("CARGO_BIN_EXE_hindsight"))
+    let unknown_source = Command::new(env!("CARGO_BIN_EXE_afterfact"))
         .args([
             "events",
             "--since",

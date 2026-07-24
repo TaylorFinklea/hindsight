@@ -1,5 +1,5 @@
-//! every hindsight parser and consumed by every downstream tool (recap, and
-//! later provenance).
+//! Canonical normalized event shared by every Afterfact parser and consumed
+//! by recap and downstream evidence tools.
 //!
 //! Shape is the shared Guildhall ingestion event model verbatim
 //! (`~/git/guildhall/.docs/ai/phases/ingestion-event-model.md` § "Normalized
@@ -71,7 +71,7 @@ pub struct Agent {
     pub provider: String,
     /// The harness that emitted the record (e.g. `claude-code`, `pi`, `codex`).
     pub harness: String,
-    /// Optional capability tier (`lead|senior|junior`) — the conductor roster concept.
+    /// Optional capability tier (`lead|senior|junior`) from orchestration evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
 }
@@ -197,13 +197,13 @@ mod tests {
                 tier: Some("senior".to_string()),
             },
             repo: Repo {
-                cwd: "/Users/tfinklea/git/hindsight".to_string(),
+                cwd: "/Users/tfinklea/git/afterfact".to_string(),
                 git_branch: Some("main".to_string()),
                 git_commit: Some("cb12723".to_string()),
             },
             tool: Tool {
                 name: "Bash".to_string(),
-                input_summary: "git commit -m \"hindsight-m0: bootstrap\"".to_string(),
+                input_summary: "git commit -m \"afterfact-m0: bootstrap\"".to_string(),
             },
             usage: Usage {
                 input_tokens: 12_345,
@@ -211,7 +211,7 @@ mod tests {
                 cost_usd: Some("0.0123".to_string()),
             },
             raw_ref: RawRef {
-                path: "/Users/tfinklea/.claude/projects/-Users-tfinklea-git-hindsight/abc.jsonl"
+                path: "/Users/tfinklea/.claude/projects/-Users-tfinklea-git-afterfact/abc.jsonl"
                     .to_string(),
                 line: 42,
             },
@@ -241,17 +241,29 @@ mod tests {
         assert_eq!(v["session_id"], "sess-1234");
         assert_eq!(v["parent_ref"], "tool_use_abc");
         assert_eq!(v["agent"]["model"], "claude-sonnet-5");
-        assert_eq!(v["repo"]["cwd"], "/Users/tfinklea/git/hindsight");
+        assert_eq!(v["repo"]["cwd"], "/Users/tfinklea/git/afterfact");
         assert_eq!(v["tool"]["name"], "Bash");
         assert_eq!(v["usage"]["input_tokens"], 12_345);
         assert_eq!(v["usage"]["output_tokens"], 678);
         assert_eq!(v["raw_ref"]["path"], e.raw_ref.path);
         assert_eq!(v["raw_ref"]["line"], 42);
         // Optional fields absent (skip_serializing_if is None)
-        assert!(v["agent"].get("tier").is_none(), "tier must be skipped when None");
-        assert!(v["repo"].get("git_branch").is_none(), "git_branch must be skipped when None");
-        assert!(v["repo"].get("git_commit").is_none(), "git_commit must be skipped when None");
-        assert!(v["usage"].get("cost_usd").is_none(), "cost_usd must be skipped when None");
+        assert!(
+            v["agent"].get("tier").is_none(),
+            "tier must be skipped when None"
+        );
+        assert!(
+            v["repo"].get("git_branch").is_none(),
+            "git_branch must be skipped when None"
+        );
+        assert!(
+            v["repo"].get("git_commit").is_none(),
+            "git_commit must be skipped when None"
+        );
+        assert!(
+            v["usage"].get("cost_usd").is_none(),
+            "cost_usd must be skipped when None"
+        );
         // Round-trip equality preserved.
         let parsed: Event = serde_json::from_value(v).expect("from value");
         assert_eq!(parsed, e);
@@ -299,8 +311,14 @@ mod tests {
     #[test]
     fn source_enum_round_trips_for_every_variant() {
         for variant in [
-            Source::ClaudeCode, Source::PiSession, Source::PiObservability, Source::Guardian,
-            Source::Codex, Source::Agy, Source::HarnessDeck, Source::Beads,
+            Source::ClaudeCode,
+            Source::PiSession,
+            Source::PiObservability,
+            Source::Guardian,
+            Source::Codex,
+            Source::Agy,
+            Source::HarnessDeck,
+            Source::Beads,
         ] {
             let s = serde_json::to_string(&variant).unwrap();
             let back: Source = serde_json::from_str(&s).unwrap();
@@ -311,9 +329,16 @@ mod tests {
     #[test]
     fn event_kind_enum_round_trips_for_every_variant() {
         for variant in [
-            EventKind::SessionStart, EventKind::Message, EventKind::ToolCall, EventKind::ToolResult,
-            EventKind::CommitEvidence, EventKind::Decision, EventKind::Usage, EventKind::Quota,
-            EventKind::Report, EventKind::FieldChange,
+            EventKind::SessionStart,
+            EventKind::Message,
+            EventKind::ToolCall,
+            EventKind::ToolResult,
+            EventKind::CommitEvidence,
+            EventKind::Decision,
+            EventKind::Usage,
+            EventKind::Quota,
+            EventKind::Report,
+            EventKind::FieldChange,
         ] {
             let s = serde_json::to_string(&variant).unwrap();
             let back: EventKind = serde_json::from_str(&s).unwrap();

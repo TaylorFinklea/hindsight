@@ -7,10 +7,10 @@ pub mod agy;
 pub mod beads;
 pub mod claude_code;
 pub mod codex;
-pub mod conductor;
 pub mod guardian;
 pub mod harness_deck;
 pub mod pi;
+pub mod undertake;
 
 use std::fs;
 use std::io;
@@ -39,11 +39,7 @@ pub(crate) fn read_dir_entries(
     ))
 }
 
-fn collect_dir_entries<I>(
-    entries: I,
-    path: &Path,
-    gaps: &mut Vec<DiscoveryGap>,
-) -> Vec<PathBuf>
+fn collect_dir_entries<I>(entries: I, path: &Path, gaps: &mut Vec<DiscoveryGap>) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = io::Result<PathBuf>>,
 {

@@ -1,6 +1,6 @@
-//! Hindsight config — source roots (with env var overrides) + `--since` parsing.
+//! Afterfact config — source roots (with env var overrides) + `--since` parsing.
 //!
-//! Mirrors conductor's closed-enum + validation pattern: source roots are
+//! Mirrors Undertake's closed-enum + validation pattern: source roots are
 //! a typed [`SourceRoots`] struct, not a `HashMap<String, PathBuf>`, and
 //! every error path goes through [`ConfigError`]. The env-var reading is
 //! isolated in [`SourceRoots::from_env`] so [`SourceRoots::resolve`] can be
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 // Error type
 // ---------------------------------------------------------------------------
 
-/// A hindsight configuration error. Never panics, never hides the cause.
+/// An Afterfact configuration error. Never panics, never hides the cause.
 #[derive(Debug, Clone)]
 pub struct ConfigError {
     message: String,
@@ -106,22 +106,22 @@ impl Since {
 // Source roots
 // ---------------------------------------------------------------------------
 
-/// Resolved filesystem roots for every source hindsight knows about.
+/// Resolved filesystem roots for every source Afterfact knows about.
 ///
 /// Defaults match the shared ingestion event model's path table:
 /// - `claude_code` → `~/.claude/projects`
 /// - `pi_sessions` → `~/.pi/agent/sessions`
 /// - `pi_observability` → `~/.pi/agent/logs` (overridable via upstream
-///   `PI_OBSERVABILITY_DIR` first, then `HINDSIGHT_PI_OBSERVABILITY_HOME`)
+///   `PI_OBSERVABILITY_DIR` first, then `AFTERFACT_PI_OBSERVABILITY_HOME`)
 /// - `codex` → `~/.codex/sessions`
 /// - `agy` → `~/.gemini/antigravity-cli/log`
 /// - `harness_deck` → `~/.harness/reports`
 /// - `beads` → `~/git`
-/// - `conductor` → `~/.local/state/conductor`
+/// - `undertake` → `~/.local/state/undertake`
 ///
-/// Per-source env var overrides (`HINDSIGHT_CLAUDE_HOME`, `HINDSIGHT_PI_SESSIONS_HOME`,
-/// `HINDSIGHT_CODEX_HOME`, `HINDSIGHT_GEMINI_HOME`,
-/// `HINDSIGHT_HARNESS_DECK_HOME`, `HINDSIGHT_BEADS_HOME`) take precedence
+/// Per-source env var overrides (`AFTERFACT_CLAUDE_HOME`, `AFTERFACT_PI_SESSIONS_HOME`,
+/// `AFTERFACT_CODEX_HOME`, `AFTERFACT_GEMINI_HOME`,
+/// `AFTERFACT_HARNESS_DECK_HOME`, `AFTERFACT_BEADS_HOME`) take precedence
 /// over the defaults; override values are also tilde-expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRoots {
@@ -139,8 +139,8 @@ pub struct SourceRoots {
     pub harness_deck: PathBuf,
     /// Root directory containing repositories with Beads interaction logs.
     pub beads: PathBuf,
-    /// Root directory containing Conductor run artifacts.
-    pub conductor: PathBuf,
+    /// Root directory containing Undertake run artifacts.
+    pub undertake: PathBuf,
 }
 
 impl SourceRoots {
@@ -166,7 +166,7 @@ impl SourceRoots {
             agy: default_root(home, ".gemini/antigravity-cli/log"),
             harness_deck: default_root(home, ".harness/reports"),
             beads: default_root(home, "git"),
-            conductor: default_root(home, ".local/state/conductor"),
+            undertake: default_root(home, ".local/state/undertake"),
         };
         if let Some(p) = env.claude_home.as_deref() {
             roots.claude_code = expand_tilde_path(p, home);
@@ -186,8 +186,8 @@ impl SourceRoots {
         if let Some(p) = env.beads_home.as_deref() {
             roots.beads = expand_tilde_path(p, home);
         }
-        if let Some(p) = env.conductor_home.as_deref() {
-            roots.conductor = expand_tilde_path(p, home);
+        if let Some(p) = env.undertake_home.as_deref() {
+            roots.undertake = expand_tilde_path(p, home);
         }
         Ok(roots)
     }
@@ -205,26 +205,26 @@ impl SourceRoots {
 pub struct EnvOverrides {
     /// Value of `$HOME`. `None` triggers the `HOME not set` error.
     pub home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_CLAUDE_HOME` (override for `claude_code` root).
+    /// Value of `AFTERFACT_CLAUDE_HOME` (override for `claude_code` root).
     pub claude_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_PI_SESSIONS_HOME` (override for `pi_sessions` root).
+    /// Value of `AFTERFACT_PI_SESSIONS_HOME` (override for `pi_sessions` root).
     pub pi_sessions_home: Option<PathBuf>,
     /// Value of `PI_OBSERVABILITY_DIR` (upstream override for `pi_observability`
-    /// root, takes priority over `HINDSIGHT_PI_OBSERVABILITY_HOME`).
+    /// root, takes priority over `AFTERFACT_PI_OBSERVABILITY_HOME`).
     pub pi_observability_dir: Option<PathBuf>,
-    /// Value of `HINDSIGHT_PI_OBSERVABILITY_HOME` (override for
+    /// Value of `AFTERFACT_PI_OBSERVABILITY_HOME` (override for
     /// `pi_observability` root).
     pub pi_observability_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_CODEX_HOME` (override for `codex` root).
+    /// Value of `AFTERFACT_CODEX_HOME` (override for `codex` root).
     pub codex_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_GEMINI_HOME` (override for `agy` root).
+    /// Value of `AFTERFACT_GEMINI_HOME` (override for `agy` root).
     pub gemini_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_HARNESS_DECK_HOME` (override for reports root).
+    /// Value of `AFTERFACT_HARNESS_DECK_HOME` (override for reports root).
     pub harness_deck_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_BEADS_HOME` (override for repository scan root).
+    /// Value of `AFTERFACT_BEADS_HOME` (override for repository scan root).
     pub beads_home: Option<PathBuf>,
-    /// Value of `HINDSIGHT_CONDUCTOR_HOME` (override for Conductor runs root).
-    pub conductor_home: Option<PathBuf>,
+    /// Value of `AFTERFACT_UNDERTAKE_HOME` (override for Undertake runs root).
+    pub undertake_home: Option<PathBuf>,
 }
 
 impl EnvOverrides {
@@ -232,22 +232,26 @@ impl EnvOverrides {
     /// corresponding variable is unset or empty.
     pub fn from_process() -> Self {
         Self {
-            home: env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from),
-            claude_home: read_path("HINDSIGHT_CLAUDE_HOME"),
-            pi_sessions_home: read_path("HINDSIGHT_PI_SESSIONS_HOME"),
+            home: env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            claude_home: read_path("AFTERFACT_CLAUDE_HOME"),
+            pi_sessions_home: read_path("AFTERFACT_PI_SESSIONS_HOME"),
             pi_observability_dir: read_path("PI_OBSERVABILITY_DIR"),
-            pi_observability_home: read_path("HINDSIGHT_PI_OBSERVABILITY_HOME"),
-            codex_home: read_path("HINDSIGHT_CODEX_HOME"),
-            gemini_home: read_path("HINDSIGHT_GEMINI_HOME"),
-            harness_deck_home: read_path("HINDSIGHT_HARNESS_DECK_HOME"),
-            beads_home: read_path("HINDSIGHT_BEADS_HOME"),
-            conductor_home: read_path("HINDSIGHT_CONDUCTOR_HOME"),
+            pi_observability_home: read_path("AFTERFACT_PI_OBSERVABILITY_HOME"),
+            codex_home: read_path("AFTERFACT_CODEX_HOME"),
+            gemini_home: read_path("AFTERFACT_GEMINI_HOME"),
+            harness_deck_home: read_path("AFTERFACT_HARNESS_DECK_HOME"),
+            beads_home: read_path("AFTERFACT_BEADS_HOME"),
+            undertake_home: read_path("AFTERFACT_UNDERTAKE_HOME"),
         }
     }
 }
 
 fn read_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+    env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -289,8 +293,8 @@ fn expand_tilde_path(p: &Path, home: &Path) -> PathBuf {
 }
 
 /// Resolve the `pi_observability` root following the env var priority:
-/// `PI_OBSERVABILITY_DIR` (upstream) → `HINDSIGHT_PI_OBSERVABILITY_HOME`
-/// (hindsight-specific) → default (`~/.pi/agent/logs`).
+/// `PI_OBSERVABILITY_DIR` (upstream) → `AFTERFACT_PI_OBSERVABILITY_HOME`
+/// (Afterfact-specific) → default (`~/.pi/agent/logs`).
 fn pi_observability_root(home: &Path, env: &EnvOverrides) -> PathBuf {
     if let Some(p) = env.pi_observability_dir.as_ref() {
         return expand_tilde_path(p, home);
@@ -420,13 +424,22 @@ mod tests {
 
     // -- source roots -------------------------------------------------------
 
-#[test]
+    #[test]
     fn source_roots_defaults_match_shared_spec_path_table() {
         let env = env_with("/Users/test");
         let roots = SourceRoots::resolve(&env).unwrap();
-        assert_eq!(roots.claude_code, PathBuf::from("/Users/test/.claude/projects"));
-        assert_eq!(roots.pi_sessions, PathBuf::from("/Users/test/.pi/agent/sessions"));
-        assert_eq!(roots.pi_observability, PathBuf::from("/Users/test/.pi/agent/logs"));
+        assert_eq!(
+            roots.claude_code,
+            PathBuf::from("/Users/test/.claude/projects")
+        );
+        assert_eq!(
+            roots.pi_sessions,
+            PathBuf::from("/Users/test/.pi/agent/sessions")
+        );
+        assert_eq!(
+            roots.pi_observability,
+            PathBuf::from("/Users/test/.pi/agent/logs")
+        );
         assert_eq!(roots.codex, PathBuf::from("/Users/test/.codex/sessions"));
         assert_eq!(
             roots.agy,
@@ -438,8 +451,8 @@ mod tests {
         );
         assert_eq!(roots.beads, PathBuf::from("/Users/test/git"));
         assert_eq!(
-            roots.conductor,
-            PathBuf::from("/Users/test/.local/state/conductor")
+            roots.undertake,
+            PathBuf::from("/Users/test/.local/state/undertake")
         );
     }
 
@@ -448,9 +461,15 @@ mod tests {
         let mut env = env_with("/Users/test");
         env.claude_home = Some(PathBuf::from("~/custom/claude"));
         let roots = SourceRoots::resolve(&env).unwrap();
-        assert_eq!(roots.claude_code, PathBuf::from("/Users/test/custom/claude"));
+        assert_eq!(
+            roots.claude_code,
+            PathBuf::from("/Users/test/custom/claude")
+        );
         // Other roots unchanged
-        assert_eq!(roots.pi_sessions, PathBuf::from("/Users/test/.pi/agent/sessions"));
+        assert_eq!(
+            roots.pi_sessions,
+            PathBuf::from("/Users/test/.pi/agent/sessions")
+        );
     }
 
     #[test]
@@ -497,36 +516,42 @@ mod tests {
     }
 
     #[test]
-    fn source_roots_honors_conductor_home_override() {
+    fn source_roots_honors_undertake_home_override() {
         let mut env = env_with("/Users/test");
-        env.conductor_home = Some(PathBuf::from("~/conductor-state"));
+        env.undertake_home = Some(PathBuf::from("~/undertake-state"));
         let roots = SourceRoots::resolve(&env).unwrap();
-        assert_eq!(roots.conductor, PathBuf::from("/Users/test/conductor-state"));
+        assert_eq!(
+            roots.undertake,
+            PathBuf::from("/Users/test/undertake-state")
+        );
     }
 
     #[test]
     fn source_roots_honors_upstream_pi_observability_dir_first() {
         let mut env = env_with("/Users/test");
         env.pi_observability_dir = Some(PathBuf::from("/upstream/pi"));
-        env.pi_observability_home = Some(PathBuf::from("/hindsight/pi"));
+        env.pi_observability_home = Some(PathBuf::from("/afterfact/pi"));
         let roots = SourceRoots::resolve(&env).unwrap();
         // Upstream PI_OBSERVABILITY_DIR wins.
         assert_eq!(roots.pi_observability, PathBuf::from("/upstream/pi"));
     }
 
     #[test]
-    fn source_roots_honors_hindsight_pi_observability_home_when_upstream_unset() {
+    fn source_roots_honors_afterfact_pi_observability_home_when_upstream_unset() {
         let mut env = env_with("/Users/test");
-        env.pi_observability_home = Some(PathBuf::from("/hindsight/pi"));
+        env.pi_observability_home = Some(PathBuf::from("/afterfact/pi"));
         let roots = SourceRoots::resolve(&env).unwrap();
-        assert_eq!(roots.pi_observability, PathBuf::from("/hindsight/pi"));
+        assert_eq!(roots.pi_observability, PathBuf::from("/afterfact/pi"));
     }
 
     #[test]
     fn source_roots_falls_back_to_default_for_pi_observability() {
         let env = env_with("/Users/test");
         let roots = SourceRoots::resolve(&env).unwrap();
-        assert_eq!(roots.pi_observability, PathBuf::from("/Users/test/.pi/agent/logs"));
+        assert_eq!(
+            roots.pi_observability,
+            PathBuf::from("/Users/test/.pi/agent/logs")
+        );
     }
 
     #[test]

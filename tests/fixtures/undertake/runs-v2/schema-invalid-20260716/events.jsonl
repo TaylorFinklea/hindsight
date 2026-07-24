@@ -1,0 +1,1 @@
+{"schema":"undertake/event@1","event_id":"schema-invalid-20260716-000001","run_id":"schema-invalid-20260716","seq":1,"ts":"2026-07-16T04:00:00Z","kind":"run_started","job":"work","profile_id":null,"target":{"repo":"/fixture/repo","bead":null},"artifact_refs":[],"outcome":"started"}

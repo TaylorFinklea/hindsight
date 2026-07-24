@@ -4,59 +4,35 @@
 
 ## Vision
 
-Hindsight is the fleet's flight recorder: `hindsight recap --since <t>` reads the
-transcript substrate (Claude Code, pi session + observability incl. guardian, Codex, agy
-lifecycle-only) and publishes a recap to harness-deck, reporting coverage gaps honestly
-instead of papering over them — it's the shared ingestion-event-model's first
-implementation, built as a lib+bin split so `provenance` can consume its parsers later
-without forking them.
+Afterfact is the fleet's flight recorder: `afterfact recap --since <t>` reads
+agent transcripts and Undertake run artifacts, reports coverage gaps honestly,
+indexes derived evidence, and publishes recap/scorecard reports without owning
+raw evidence or execution policy.
 
 ## Now / Next / Later
 
-<!-- Active items. Trim as completed; no claim markers — first agent to pick it up writes it. -->
-
 ### Now
-- [ ] `bd ready` in this repo — work the seeded backlog in dependency order (hindsight-m0 first)
+- [x] Clean Afterfact source/database/ingest cutover on `feat/four-tool-clean-rename`.
 
 ### Next
-- [ ] Once M0-M4 close: hand the ingestion lib's extraction decision to whichever agent starts `provenance`
+- [ ] Complete execution-profile scorecards and evidence-pinned roster recommendations.
+- [ ] Hand the ingestion library's extraction boundary to attribution consumers without forking parsers.
 
 ### Later
-- [ ] `hindsight why` (v2, causal root-cause) — spec-only for now, see `.docs/ai/phases/hindsight-v1-spec.md` § Deferred
+- [ ] `afterfact why` causal root-cause analysis; spec-only.
 
-## Milestones
+## Current contracts
 
-### M0: bootstrap
-- [ ] Cargo skeleton (lib+bin), `event.rs`, `cli.rs` stub, `config.rs`
-
-### M1: claude-code parser
-- [ ] `sources/claude_code.rs` + fixtures, incl. all 3 commit-message-extraction patterns
-
-### M2: codex + pi parsers
-- [ ] `sources/codex.rs` + fixtures
-- [ ] `sources/pi_session.rs` + `sources/pi_observability.rs` (guardian pass-through only) + sessionFile join
-
-### M3: recap aggregation
-- [ ] `recap.rs` + `gaps.rs` + `deck.rs` + `cli.rs` wired end-to-end → harness-deck report
-
-### M4: guardian/agy + hardening
-- [ ] `sources/agy.rs` (lifecycle+quota) + guardian_decision full schema + fixture secrets-audit + gated live-fs integration test
-
-### M5: harness-deck + beads sources (post-recap completeness)
-- [x] `sources/harness_deck.rs` + `sources/beads.rs` — completed after M3 per bd dep; scope authority is
-  the suite-level ADR (`~/git/guildhall/.docs/ai/decisions.md` 2026-07-02 "Ingestion source
-  coverage"), see `decisions.md` 2026-07-02 pointer entry
-
-## Backlog
-
-Seeded in beads (`bd`), not here — see `bd ready` / `.beads/`. Each bead's description names
-the spec section to read first (`.docs/ai/phases/hindsight-v1-spec.md`); routing fields
-(`tier_floor`/`complexity`/`verify_cmd`) live in bd metadata, mirrored in notes.
+- Package/library/binary: `afterfact`.
+- Event stream: `afterfact/event@2`.
+- Undertake inputs: `undertake/run@2` and `undertake/event@2`.
+- Derived store: `~/.local/share/afterfact/afterfact.sqlite3`.
+- Reports: project/harness `afterfact`.
+- Historical source labels and the historical v1 phase spec remain immutable evidence.
 
 ## Constraints
 
-- Rust only; serde + serde_json + std — no new dependency without a `decisions.md` ADR (no
-  tokio, no clap, no chrono).
-- Fixtures only in unit tests — never read live `~/.claude`/`~/.pi`/`~/.codex`/`~/.gemini` in
-  the unit suite; a live-path integration smoke test must be env-flag-gated and off by default.
-- Never push, never touch bd from worker code, never write into `~/.claude`/`~/.pi`/`~/.codex`.
+- Rust only; no dependency growth without an ADR.
+- Fixtures only in unit tests; live filesystem tests remain explicit opt-in.
+- Raw artifacts and the observation journal are canonical; SQLite is derived.
+- Never push, mutate live state, or read a legacy runtime root implicitly.

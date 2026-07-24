@@ -1,4 +1,4 @@
-//! Hindsight — fleet flight recorder.
+//! Afterfact — fleet flight recorder.
 //!
 //! Thin binary: hand the raw args (sans binary name) to the library
 //! `cli::run` and propagate its exit code.

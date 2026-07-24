@@ -1,11 +1,13 @@
-//! Incremental ingestion of the wired Hindsight sources into the derived store.
+//! Incremental ingestion of the wired Afterfact sources into the derived store.
 
-use crate::event::{redacted_tool_summary, Event, Source};
+use crate::event::{Event, Source, redacted_tool_summary};
 use crate::gaps::{self, GapCode, GapNote};
 use crate::recap::RecapRoots;
-use crate::sources::{agy, beads, claude_code, codex, conductor, harness_deck, pi, DiscoveryResult};
+use crate::sources::{
+    DiscoveryResult, agy, beads, claude_code, codex, harness_deck, pi, undertake,
+};
 use crate::store::Store;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::fs;
 use std::io;
@@ -120,11 +122,11 @@ pub fn run(roots: &RecapRoots, store: &mut Store) -> Result<IngestReport, Ingest
         &observed_at,
         &mut report,
     )?;
-    ingest_conductor(store, roots.conductor.as_path(), &mut report)?;
+    ingest_undertake(store, roots.undertake.as_path(), &mut report)?;
     Ok(report)
 }
 
-fn ingest_conductor(
+fn ingest_undertake(
     store: &mut Store,
     root: &Path,
     report: &mut IngestReport,
@@ -132,12 +134,12 @@ fn ingest_conductor(
     if !root.is_dir() {
         return Ok(());
     }
-    let run_dirs = conductor::discover_run_dirs(root)
-        .map_err(|error| IngestError::new(format!("discover conductor runs: {error}")))?;
+    let run_dirs = undertake::discover_run_dirs(root)
+        .map_err(|error| IngestError::new(format!("discover Undertake runs: {error}")))?;
     for run_dir in run_dirs {
         report.files_scanned += 1;
-        let run_report = conductor::ingest_run(&run_dir, store)
-            .map_err(|error| IngestError::new(format!("ingest conductor run: {error}")))?;
+        let run_report = undertake::ingest_run(&run_dir, store)
+            .map_err(|error| IngestError::new(format!("ingest Undertake run: {error}")))?;
         report.gaps_written += run_report.gaps_written;
     }
     Ok(())
@@ -281,8 +283,9 @@ fn ingest_file(
 
     let (parse_bytes, replay_line, checkpoint) = match change {
         Change::Append { cursor, line } => {
-            let cursor = usize::try_from(cursor)
-                .map_err(|_| IngestError::new(format!("stored cursor is too large for {display_path}")))?;
+            let cursor = usize::try_from(cursor).map_err(|_| {
+                IngestError::new(format!("stored cursor is too large for {display_path}"))
+            })?;
             (
                 &bytes[cursor..],
                 line,
@@ -300,7 +303,11 @@ fn ingest_file(
     let mut parsed = parse(&display_path, &contents, replay_line, checkpoint);
     if !matches!(
         source,
-        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
+        Source::ClaudeCode
+            | Source::Codex
+            | Source::PiSession
+            | Source::PiObservability
+            | Source::Agy
     ) && replay_line > 1
     {
         shift_raw_lines(&mut parsed, replay_line.saturating_sub(1));
@@ -384,7 +391,7 @@ fn change_for(existing: &ExistingFile, bytes: &[u8], fingerprint: &str) -> Chang
         && usize::try_from(existing.size_bytes)
             .ok()
             .and_then(|end| bytes.get(..end))
-        .is_some_and(|prefix| hash_bytes(prefix) == existing.fingerprint)
+            .is_some_and(|prefix| hash_bytes(prefix) == existing.fingerprint)
     {
         return Change::Append {
             cursor: existing.cursor,
@@ -681,13 +688,19 @@ fn shift_raw_lines(parsed: &mut ParsedSource, offset: u64) {
 fn is_stateful_source(source: Source) -> bool {
     matches!(
         source,
-        Source::ClaudeCode | Source::Codex | Source::PiSession | Source::PiObservability | Source::Agy
+        Source::ClaudeCode
+            | Source::Codex
+            | Source::PiSession
+            | Source::PiObservability
+            | Source::Agy
     )
 }
 
 fn checkpoint_decodes(source: Source, checkpoint: &str) -> bool {
     match source {
-        Source::ClaudeCode => decode_checkpoint::<claude_code::ClaudeCodeCheckpoint>(checkpoint).is_some(),
+        Source::ClaudeCode => {
+            decode_checkpoint::<claude_code::ClaudeCodeCheckpoint>(checkpoint).is_some()
+        }
         Source::Codex => decode_checkpoint::<codex::CodexCheckpoint>(checkpoint).is_some(),
         Source::PiSession => decode_checkpoint::<pi::PiSessionCheckpoint>(checkpoint).is_some(),
         Source::PiObservability => {
@@ -709,7 +722,12 @@ where
     }
 }
 
-fn parse_claude_code(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
+fn parse_claude_code(
+    path: &str,
+    contents: &str,
+    first_line: u64,
+    checkpoint: &str,
+) -> ParsedSource {
     let checkpoint = decode_checkpoint(checkpoint).expect("validated Claude Code checkpoint");
     let (parsed, checkpoint) =
         claude_code::parse_incremental(path, contents, first_line, checkpoint);
@@ -740,7 +758,8 @@ fn parse_codex(path: &str, contents: &str, first_line: u64, checkpoint: &str) ->
 
 fn parse_pi_session(path: &str, contents: &str, first_line: u64, checkpoint: &str) -> ParsedSource {
     let checkpoint = decode_checkpoint(checkpoint).expect("validated pi session checkpoint");
-    let (parsed, checkpoint) = pi::parse_session_incremental(path, contents, first_line, checkpoint);
+    let (parsed, checkpoint) =
+        pi::parse_session_incremental(path, contents, first_line, checkpoint);
     ParsedSource {
         events: parsed.events,
         gaps: parsed
@@ -773,7 +792,8 @@ fn parse_pi_observability(
             .filter(|gap| gap.path == path)
             .map(|gap| (gap.path, gap.line, gap.reason))
             .collect(),
-        checkpoint: serde_json::to_string(&checkpoint).expect("serialize pi observability checkpoint"),
+        checkpoint: serde_json::to_string(&checkpoint)
+            .expect("serialize pi observability checkpoint"),
     }
 }
 
@@ -917,18 +937,18 @@ mod tests {
             agy: root.join("agy"),
             harness_deck: root.join("harness-deck"),
             beads: root.join("beads"),
-            conductor: root.join("conductor"),
+            undertake: root.join("undertake"),
         }
     }
 
     fn temp_store(label: &str) -> (PathBuf, Store) {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "hindsight-ingest-{label}-{}-{sequence}",
+            "afterfact-ingest-{label}-{}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).expect("create temporary root");
-        let store = Store::open(root.join("hindsight.sqlite3")).expect("open temporary store");
+        let store = Store::open(root.join("afterfact.sqlite3")).expect("open temporary store");
         (root, store)
     }
 
@@ -959,25 +979,28 @@ mod tests {
         assert_eq!(second.files_appended, 0);
         assert_eq!(second.files_replayed, 0);
         assert_eq!(first_counts.0, 17);
-        let conn = Connection::open(store.path()).expect("open conductor fixture store");
+        let conn = Connection::open(store.path()).expect("open Undertake fixture store");
         let runs: i64 = conn
             .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
-            .expect("conductor runs");
+            .expect("Undertake runs");
         let attempts: i64 = conn
             .query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))
-            .expect("conductor attempts");
+            .expect("Undertake attempts");
         let artifacts: i64 = conn
             .query_row("SELECT COUNT(*) FROM artifacts", [], |row| row.get(0))
-            .expect("conductor artifacts");
-        let conductor_gaps: i64 = conn
+            .expect("Undertake artifacts");
+        let undertake_gaps: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM coverage_gaps WHERE code = 'conductor-schema'",
+                "SELECT COUNT(*) FROM coverage_gaps WHERE code = 'undertake-schema'",
                 [],
                 |row| row.get(0),
             )
-            .expect("conductor coverage gaps");
-        assert_eq!((runs, attempts, artifacts), (4, 5, 2));
-        assert!(conductor_gaps >= 1, "schema-invalid fixture must leave a gap");
+            .expect("Undertake coverage gaps");
+        assert_eq!((runs, attempts, artifacts), (4, 5, 6));
+        assert!(
+            undertake_gaps >= 1,
+            "schema-invalid fixture must leave a gap"
+        );
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 
@@ -999,7 +1022,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing,
             beads: source_root.clone(),
-            conductor: root.join("missing-conductor"),
+            undertake: root.join("missing-undertake"),
         };
         run(&roots, &mut store).expect("initial ingest");
         let initial = counts(&store).1;
@@ -1053,7 +1076,7 @@ mod tests {
             agy: fixture_roots.agy,
             harness_deck: fixture_roots.harness_deck,
             beads: source_root,
-            conductor: root.join("missing-conductor"),
+            undertake: root.join("missing-undertake"),
         };
 
         run(&roots, &mut store).expect("ingest fixtures");
@@ -1073,8 +1096,14 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("count retained commit summaries");
-        assert_eq!(leaked_generic, 0, "generic tool input must be redacted at rest");
-        assert!(retained_commits > 0, "commit evidence must remain available");
+        assert_eq!(
+            leaked_generic, 0,
+            "generic tool input must be redacted at rest"
+        );
+        assert!(
+            retained_commits > 0,
+            "commit evidence must remain available"
+        );
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 
@@ -1101,7 +1130,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
-            conductor: root.join("missing-conductor"),
+            undertake: root.join("missing-undertake"),
         };
         run(&roots, &mut store).expect("initial ingest");
         std::fs::OpenOptions::new()
@@ -1150,7 +1179,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
-            conductor: root.join("missing-conductor"),
+            undertake: root.join("missing-undertake"),
         };
         match source {
             Source::ClaudeCode => roots.claude_code = source_root,
@@ -1245,7 +1274,8 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
             ("incompatible", "{\"unexpected\":true}"),
         ] {
             for fixture in &fixtures {
-                let (root, mut store) = temp_store(&format!("{}-{checkpoint_label}", fixture.label));
+                let (root, mut store) =
+                    temp_store(&format!("{}-{checkpoint_label}", fixture.label));
                 let source_root = root.join(fixture.label);
                 let source_path = source_root.join(fixture.file_name);
                 std::fs::create_dir_all(&source_root).expect("create stateful source root");
@@ -1269,8 +1299,16 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
 
                 let report = run(&roots, &mut store).expect("ingest stateful append");
 
-                assert_eq!(report.files_replayed, 1, "{} checkpoint={checkpoint:?}", fixture.label);
-                assert_eq!(report.files_appended, 0, "{} checkpoint={checkpoint:?}", fixture.label);
+                assert_eq!(
+                    report.files_replayed, 1,
+                    "{} checkpoint={checkpoint:?}",
+                    fixture.label
+                );
+                assert_eq!(
+                    report.files_appended, 0,
+                    "{} checkpoint={checkpoint:?}",
+                    fixture.label
+                );
                 let appended_line = u64::try_from(fixture.initial.lines().count())
                     .expect("fixture line count")
                     .saturating_add(1);
@@ -1286,9 +1324,21 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .expect("appended event retains pre-cursor context");
-                assert_eq!(tool, fixture.expected_tool, "{} checkpoint={checkpoint:?}", fixture.label);
-                assert_eq!(model, fixture.expected_model, "{} checkpoint={checkpoint:?}", fixture.label);
-                assert_eq!(cwd, fixture.expected_cwd, "{} checkpoint={checkpoint:?}", fixture.label);
+                assert_eq!(
+                    tool, fixture.expected_tool,
+                    "{} checkpoint={checkpoint:?}",
+                    fixture.label
+                );
+                assert_eq!(
+                    model, fixture.expected_model,
+                    "{} checkpoint={checkpoint:?}",
+                    fixture.label
+                );
+                assert_eq!(
+                    cwd, fixture.expected_cwd,
+                    "{} checkpoint={checkpoint:?}",
+                    fixture.label
+                );
                 std::fs::remove_dir_all(root).expect("remove temporary root");
             }
         }
@@ -1318,7 +1368,7 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
             agy: missing.clone(),
             harness_deck: missing,
             beads: source_root,
-            conductor: root.join("missing-conductor"),
+            undertake: root.join("missing-undertake"),
         };
 
         run(&roots, &mut store).expect("ingest incomplete tail");
@@ -1330,7 +1380,10 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
                 |row| row.get(0),
             )
             .expect("count incomplete-tail gaps");
-        assert_eq!(initial_gap_count, 1, "the incomplete record is initially a gap");
+        assert_eq!(
+            initial_gap_count, 1,
+            "the incomplete record is initially a gap"
+        );
 
         std::fs::OpenOptions::new()
             .append(true)
@@ -1356,8 +1409,14 @@ I0701 00:00:01.000000 1 model_config_manager.go:157] Propagating selected model 
                 |row| row.get(0),
             )
             .expect("count completed-tail events");
-        assert_eq!(final_gap_count, 0, "the stale incomplete-record gap is replaced");
-        assert_eq!(completed_event_count, 1, "the completed record is indexed at its original line");
+        assert_eq!(
+            final_gap_count, 0,
+            "the stale incomplete-record gap is replaced"
+        );
+        assert_eq!(
+            completed_event_count, 1,
+            "the completed record is indexed at its original line"
+        );
         std::fs::remove_dir_all(root).expect("remove temporary root");
     }
 }

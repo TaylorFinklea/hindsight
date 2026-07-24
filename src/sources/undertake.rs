@@ -1,4 +1,4 @@
-//! Conductor `run@1` manifests and `event@1` run logs.
+//! Undertake `run@2` manifests and `event@2` run logs.
 
 use crate::store::Store;
 use rusqlite::params;
@@ -11,12 +11,12 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-const RUN_SCHEMA: &str = "conductor/run@1";
-const EVENT_SCHEMA: &str = "conductor/event@1";
+const RUN_SCHEMA: &str = "undertake/run@2";
+const EVENT_SCHEMA: &str = "undertake/event@2";
 
-/// A validation gap found while reading a Conductor run.
+/// A validation gap found while reading an Undertake run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConductorGap {
+pub struct UndertakeGap {
     /// The manifest or event file containing the gap.
     pub path: String,
     /// One-based line number; manifest-level gaps use line one.
@@ -25,12 +25,12 @@ pub struct ConductorGap {
     pub reason: String,
 }
 
-/// A normalized Conductor run suitable for scorecard queries.
+/// A normalized Undertake run suitable for scorecard queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConductorRun {
-    /// Stable Conductor run ID.
+pub struct UndertakeRun {
+    /// Stable Undertake run ID.
     pub id: String,
-    /// Closed Conductor job kind.
+    /// Closed Undertake job kind.
     pub job: String,
     /// Target repository and optional Bead.
     pub target: String,
@@ -46,12 +46,12 @@ pub struct ConductorRun {
 
 /// One normalized attempt assembled from attempt events.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConductorAttempt {
+pub struct UndertakeAttempt {
     /// Stable derived attempt ID.
     pub id: String,
     /// Owning run ID.
     pub run_id: String,
-    /// Opaque Bursar profile ID.
+    /// Opaque Musterroll profile ID.
     pub profile_id: String,
     /// Job dimension copied from the run.
     pub job: String,
@@ -65,21 +65,21 @@ pub struct ConductorAttempt {
     pub verifier_ref: Option<String>,
     /// Reviewer result reference.
     pub reviewer_ref: Option<String>,
-    /// Optional scorecard input tokens; not carried by `conductor/event@1`.
+    /// Optional scorecard input tokens; absent from basic attempt events.
     pub input_tokens: Option<i64>,
-    /// Optional scorecard output tokens; not carried by `conductor/event@1`.
+    /// Optional scorecard output tokens; absent from basic attempt events.
     pub output_tokens: Option<i64>,
-    /// Optional scorecard cost; not carried by `conductor/event@1`.
+    /// Optional scorecard cost; absent from basic attempt events.
     pub cost_usd: Option<String>,
-    /// Optional task tier dimension; not carried by `conductor/event@1`.
+    /// Optional task tier dimension.
     pub task_tier: Option<String>,
-    /// Optional task complexity dimension; not carried by `conductor/event@1`.
+    /// Optional task complexity dimension.
     pub complexity: Option<String>,
 }
 
 /// An artifact identity; content is never copied into the derived store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConductorArtifact {
+pub struct UndertakeArtifact {
     /// Stable derived artifact row ID.
     pub id: String,
     /// Optional owning attempt.
@@ -88,26 +88,26 @@ pub struct ConductorArtifact {
     pub kind: String,
     /// Canonical relative or external path from the contract.
     pub path: String,
-    /// SHA-256 identity supplied by Conductor.
+    /// SHA-256 identity supplied by Undertake.
     pub content_hash: String,
 }
 
 /// Parsed run data and all visible validation gaps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConductorParseResult {
+pub struct UndertakeParseResult {
     /// Validated run, if the manifest was structurally usable.
-    pub run: Option<ConductorRun>,
+    pub run: Option<UndertakeRun>,
     /// Derived attempts from the event stream.
-    pub attempts: Vec<ConductorAttempt>,
+    pub attempts: Vec<UndertakeAttempt>,
     /// Valid artifact identities from the manifest and event stream.
-    pub artifacts: Vec<ConductorArtifact>,
+    pub artifacts: Vec<UndertakeArtifact>,
     /// Schema, sequence, identity, and hash gaps.
-    pub gaps: Vec<ConductorGap>,
+    pub gaps: Vec<UndertakeGap>,
 }
 
-/// Counts written by one Conductor run ingestion.
+/// Counts written by one Undertake run ingestion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConductorIngestReport {
+pub struct UndertakeIngestReport {
     /// Whether a new run row was written.
     pub runs_written: usize,
     /// New attempt rows written.
@@ -120,11 +120,11 @@ pub struct ConductorIngestReport {
 
 /// Error returned when the store or run directory cannot be read or updated.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConductorIngestError {
+pub struct UndertakeIngestError {
     message: String,
 }
 
-impl ConductorIngestError {
+impl UndertakeIngestError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -132,15 +132,15 @@ impl ConductorIngestError {
     }
 }
 
-impl fmt::Display for ConductorIngestError {
+impl fmt::Display for UndertakeIngestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for ConductorIngestError {}
+impl std::error::Error for UndertakeIngestError {}
 
-impl From<rusqlite::Error> for ConductorIngestError {
+impl From<rusqlite::Error> for UndertakeIngestError {
     fn from(error: rusqlite::Error) -> Self {
         Self::new(error.to_string())
     }
@@ -176,11 +176,14 @@ struct Manifest {
     run_id: String,
     job: String,
     target: Target,
+    details: Value,
     created_at: String,
     updated_at: String,
     approved_profiles: ProfileEnvelope,
     limits: Value,
-    bursar_roster_artifact: Option<ArtifactRef>,
+    musterroll_roster_artifact: Option<ArtifactRef>,
+    roster_snapshot: Option<ArtifactRef>,
+    roster_policy_sha256: Option<String>,
     verifier: Verifier,
     #[serde(default)]
     artifacts: Vec<ArtifactRef>,
@@ -204,15 +207,15 @@ struct RunEvent {
 }
 
 struct AttemptBuilder {
-    attempt: ConductorAttempt,
+    attempt: UndertakeAttempt,
 }
 
 /// Parse one `<run-dir>` containing `manifest.json` and `events.jsonl`.
 #[allow(clippy::too_many_lines)]
 #[must_use]
-pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
+pub fn parse_run_dir(run_dir: &Path) -> UndertakeParseResult {
     let manifest_path = run_dir.join("manifest.json");
-    let mut result = ConductorParseResult::default();
+    let mut result = UndertakeParseResult::default();
     let Some(manifest) = read_json::<Manifest>(&manifest_path, &mut result.gaps) else {
         return result;
     };
@@ -236,7 +239,7 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
     }
     if !matches!(
         manifest.job.as_str(),
-        "work" | "review" | "consult" | "arena"
+        "work" | "review" | "consult" | "plan"
     ) {
         result.gaps.push(gap(
             &manifest_path,
@@ -267,22 +270,46 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
         ));
     }
     if !manifest.limits.is_object() {
-        result.gaps.push(gap(&manifest_path, 1, "limits must be an object"));
+        result
+            .gaps
+            .push(gap(&manifest_path, 1, "limits must be an object"));
+    }
+    if manifest.details.get("job").and_then(Value::as_str) != Some(manifest.job.as_str()) {
+        result.gaps.push(gap(
+            &manifest_path,
+            1,
+            "details job does not match manifest job",
+        ));
+    }
+    if manifest
+        .roster_policy_sha256
+        .as_deref()
+        .is_none_or(|hash| !valid_sha256(hash))
+    {
+        result.gaps.push(gap(
+            &manifest_path,
+            1,
+            "manifest is missing a valid roster_policy_sha256",
+        ));
     }
     validate_target(&manifest.target, &manifest_path, 1, &mut result.gaps);
     if manifest.lifecycle == "finished" && manifest.outcome.as_deref().is_none_or(str::is_empty) {
-        result
-            .gaps
-            .push(gap(&manifest_path, 1, "finished manifest is missing outcome"));
+        result.gaps.push(gap(
+            &manifest_path,
+            1,
+            "finished manifest is missing outcome",
+        ));
     }
     if manifest.lifecycle != "finished" && manifest.outcome.is_some() {
-        result
-            .gaps
-            .push(gap(&manifest_path, 1, "non-terminal manifest has an outcome"));
+        result.gaps.push(gap(
+            &manifest_path,
+            1,
+            "non-terminal manifest has an outcome",
+        ));
     }
 
     let target = target_ref(&manifest.target);
-    result.run = Some(ConductorRun {
+    result.run = Some(UndertakeRun {
         id: manifest.run_id.clone(),
         job: manifest.job.clone(),
         target,
@@ -297,15 +324,24 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
     });
 
     let mut manifest_artifacts = Vec::new();
-    if let Some(artifact) = manifest.bursar_roster_artifact.as_ref() {
+    if let Some(artifact) = manifest.musterroll_roster_artifact.as_ref() {
+        manifest_artifacts.push(("roster-source".to_string(), artifact));
+    }
+    if let Some(artifact) = manifest.roster_snapshot.as_ref() {
         manifest_artifacts.push(("roster".to_string(), artifact));
+    } else {
+        result.gaps.push(gap(
+            &manifest_path,
+            1,
+            "manifest is missing the copied roster snapshot",
+        ));
     }
     for artifact in &manifest.artifacts {
         manifest_artifacts.push((artifact_kind(&artifact.path), artifact));
     }
     for (kind, artifact) in manifest_artifacts {
         if validate_artifact(run_dir, &manifest_path, artifact, &mut result.gaps) {
-            result.artifacts.push(ConductorArtifact {
+            result.artifacts.push(UndertakeArtifact {
                 id: artifact_id(&manifest.run_id, None, &kind, artifact),
                 attempt_id: None,
                 kind,
@@ -471,14 +507,12 @@ pub fn parse_run_dir(run_dir: &Path) -> ConductorParseResult {
     result
 }
 
-/// Discover run directories below a Conductor state root.
+/// Discover run directories below an Undertake state root.
 pub fn discover_run_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     let root = if root.join("manifest.json").is_file() {
         root.to_path_buf()
-    } else if root.join("runs").is_dir() {
-        root.join("runs")
     } else {
-        root.to_path_buf()
+        root.join("runs-v2")
     };
     if !root.is_dir() {
         return Ok(Vec::new());
@@ -494,47 +528,47 @@ pub fn discover_run_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(runs)
 }
 
-/// Ingest one run directory into the rebuildable Hindsight store.
+/// Ingest one run directory into the rebuildable Afterfact store.
 pub fn ingest_run(
     run_dir: &Path,
     store: &mut Store,
-) -> Result<ConductorIngestReport, ConductorIngestError> {
+) -> Result<UndertakeIngestReport, UndertakeIngestError> {
     let parsed = parse_run_dir(run_dir);
     let manifest_path = run_dir.join("manifest.json");
     let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|error| ConductorIngestError::new(format!("read manifest: {error}")))?;
+        .map_err(|error| UndertakeIngestError::new(format!("read manifest: {error}")))?;
     let fingerprint = sha256_hex(&manifest_bytes);
     let path = manifest_path.display().to_string();
     let transaction = store
         .connection_mut()
         .transaction()
-        .map_err(|error| ConductorIngestError::new(format!("begin conductor ingest: {error}")))?;
+        .map_err(|error| UndertakeIngestError::new(format!("begin Undertake ingest: {error}")))?;
     transaction
         .execute(
-            "INSERT INTO source_files (source, path, fingerprint, size_bytes, cursor, status, updated_at) VALUES ('conductor', ?1, ?2, ?3, ?3, 'indexed', 'conductor') ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint, size_bytes=excluded.size_bytes, cursor=excluded.cursor, status=excluded.status, updated_at=excluded.updated_at",
+            "INSERT INTO source_files (source, path, fingerprint, size_bytes, cursor, status, updated_at) VALUES ('undertake', ?1, ?2, ?3, ?3, 'indexed', 'undertake') ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint, size_bytes=excluded.size_bytes, cursor=excluded.cursor, status=excluded.status, updated_at=excluded.updated_at",
             params![
                 path,
                 fingerprint,
                 i64::try_from(manifest_bytes.len()).unwrap_or(i64::MAX)
             ],
         )
-        .map_err(|error| ConductorIngestError::new(format!("store conductor source: {error}")))?;
+        .map_err(|error| UndertakeIngestError::new(format!("store Undertake source: {error}")))?;
     let source_id: i64 = transaction
         .query_row(
             "SELECT id FROM source_files WHERE path = ?1",
             [&path],
             |row| row.get(0),
         )
-        .map_err(|error| ConductorIngestError::new(format!("read conductor source: {error}")))?;
-    let mut report = ConductorIngestReport::default();
+        .map_err(|error| UndertakeIngestError::new(format!("read Undertake source: {error}")))?;
+    let mut report = UndertakeIngestReport::default();
     for item in &parsed.gaps {
         let id = format!(
-            "conductor-gap-{}",
+            "undertake-gap-{}",
             sha256_hex(format!("{}:{}:{}", item.path, item.line, item.reason).as_bytes())
         );
         report.gaps_written += transaction
             .execute(
-                "INSERT OR IGNORE INTO coverage_gaps (id, source_file_id, code, level, detail, raw_path, raw_line, observed_at) VALUES (?1, ?2, 'conductor-schema', 'err', ?3, ?4, ?5, 'conductor')",
+                "INSERT OR IGNORE INTO coverage_gaps (id, source_file_id, code, level, detail, raw_path, raw_line, observed_at) VALUES (?1, ?2, 'undertake-schema', 'err', ?3, ?4, ?5, 'undertake')",
                 params![
                     id,
                     source_id,
@@ -546,7 +580,7 @@ pub fn ingest_run(
     }
     let Some(run) = parsed.run.as_ref() else {
         transaction.commit().map_err(|error| {
-            ConductorIngestError::new(format!("commit conductor gaps: {error}"))
+            UndertakeIngestError::new(format!("commit Undertake gaps: {error}"))
         })?;
         return Ok(report);
     };
@@ -573,13 +607,13 @@ pub fn ingest_run(
     for artifact in &parsed.artifacts {
         report.artifacts_written += transaction
             .execute(
-                "INSERT OR IGNORE INTO artifacts (id, attempt_id, kind, path, content_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'conductor')",
+                "INSERT OR IGNORE INTO artifacts (id, attempt_id, kind, path, content_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'undertake')",
                 params![artifact.id, artifact.attempt_id, artifact.kind, artifact.path, artifact.content_hash],
             )?;
     }
     transaction
         .commit()
-        .map_err(|error| ConductorIngestError::new(format!("commit conductor ingest: {error}")))?;
+        .map_err(|error| UndertakeIngestError::new(format!("commit Undertake ingest: {error}")))?;
     Ok(report)
 }
 
@@ -588,7 +622,7 @@ fn derive_attempts(
     manifest: &Manifest,
     events: &[(RunEvent, u64)],
     run_dir: &Path,
-    result: &mut ConductorParseResult,
+    result: &mut UndertakeParseResult,
 ) {
     let mut builders = Vec::<AttemptBuilder>::new();
     let mut active = HashMap::<String, usize>::new();
@@ -613,7 +647,7 @@ fn derive_attempts(
             }
             let id = format!("{}-attempt-{:03}", manifest.run_id, builders.len() + 1);
             builders.push(AttemptBuilder {
-                attempt: ConductorAttempt {
+                attempt: UndertakeAttempt {
                     id: id.clone(),
                     run_id: manifest.run_id.clone(),
                     profile_id: profile_id.clone(),
@@ -736,7 +770,7 @@ fn derive_attempts(
             {
                 let attempt_id = artifact_attempt.clone();
                 let kind = artifact_kind(&artifact.path);
-                result.artifacts.push(ConductorArtifact {
+                result.artifacts.push(UndertakeArtifact {
                     id: artifact_id(&manifest.run_id, attempt_id.as_deref(), &kind, artifact),
                     attempt_id,
                     kind,
@@ -768,16 +802,20 @@ fn latest_attempt(builders: &[AttemptBuilder], profile_id: Option<&str>) -> Opti
         .map(|(index, _)| index)
 }
 
-fn validate_target(target: &Target, path: &Path, line: u64, gaps: &mut Vec<ConductorGap>) {
+fn validate_target(target: &Target, path: &Path, line: u64, gaps: &mut Vec<UndertakeGap>) {
     if target.repo.trim().is_empty() {
         gaps.push(gap(path, line, "target repo must not be empty"));
     }
-    if target.bead.as_deref().is_some_and(|bead| bead.trim().is_empty()) {
+    if target
+        .bead
+        .as_deref()
+        .is_some_and(|bead| bead.trim().is_empty())
+    {
         gaps.push(gap(path, line, "target bead must not be empty"));
     }
 }
 
-fn read_json<T: for<'a> Deserialize<'a>>(path: &Path, gaps: &mut Vec<ConductorGap>) -> Option<T> {
+fn read_json<T: for<'a> Deserialize<'a>>(path: &Path, gaps: &mut Vec<UndertakeGap>) -> Option<T> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -798,7 +836,7 @@ fn validate_artifact(
     run_dir: &Path,
     contract_path: &Path,
     artifact: &ArtifactRef,
-    gaps: &mut Vec<ConductorGap>,
+    gaps: &mut Vec<UndertakeGap>,
 ) -> bool {
     if artifact.path.trim().is_empty() || !valid_sha256(&artifact.sha256) {
         gaps.push(gap(
@@ -888,7 +926,7 @@ fn artifact_id(
     artifact: &ArtifactRef,
 ) -> String {
     format!(
-        "conductor-artifact-{}",
+        "undertake-artifact-{}",
         sha256_hex(
             format!(
                 "{run_id}|{}|{kind}|{}|{}",
@@ -905,8 +943,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn gap(path: &Path, line: u64, reason: impl Into<String>) -> ConductorGap {
-    ConductorGap {
+fn gap(path: &Path, line: u64, reason: impl Into<String>) -> UndertakeGap {
+    UndertakeGap {
         path: path.display().to_string(),
         line,
         reason: reason.into(),
@@ -925,7 +963,7 @@ mod tests {
 
     fn temp(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "hindsight-conductor-{label}-{}-{}",
+            "afterfact-undertake-{label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -936,7 +974,7 @@ mod tests {
 
     fn fixture_run(run_id: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/conductor/runs")
+            .join("tests/fixtures/undertake/runs-v2")
             .join(run_id)
     }
 
@@ -962,23 +1000,31 @@ mod tests {
     }
 
     #[test]
-    fn conductor_source_parses_complete_interrupted_resumed_and_failed_runs() {
+    fn undertake_source_parses_complete_interrupted_resumed_and_failed_runs() {
         for (label, expected_job, expected_outcome) in [
             ("complete-20260716", "work", Some("passed")),
             ("interrupted-20260716", "consult", None),
-            ("resumed-20260716", "arena", Some("passed")),
+            ("resumed-20260716", "review", Some("passed")),
             ("failed-20260716", "review", Some("failed")),
         ] {
             let root = fixture_run(label);
             let result = parse_run_dir(&root);
             assert_eq!(result.run.as_ref().expect("run").job, expected_job);
-            assert_eq!(result.run.as_ref().and_then(|run| run.outcome.as_deref()), expected_outcome);
+            assert_eq!(
+                result.run.as_ref().and_then(|run| run.outcome.as_deref()),
+                expected_outcome
+            );
             assert!(!result.attempts.is_empty());
             assert!(result.gaps.is_empty(), "{label}: {:?}", result.gaps);
         }
         let invalid = parse_run_dir(&fixture_run("schema-invalid-20260716"));
         assert!(invalid.run.is_none());
-        assert!(invalid.gaps.iter().any(|gap| gap.reason.contains("unknown schema")));
+        assert!(
+            invalid
+                .gaps
+                .iter()
+                .any(|gap| gap.reason.contains("unknown schema"))
+        );
 
         let complete = parse_run_dir(&fixture_run("complete-20260716"));
         let attempt = complete.attempts.first().expect("complete attempt");
@@ -988,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn conductor_source_matches_post_attempt_verifier_and_external_reviewer_profiles() {
+    fn undertake_source_matches_post_attempt_verifier_and_external_reviewer_profiles() {
         let (parent, root) = copied_fixture("resumed-20260716", "real-event-profiles");
         let mut lines = fs::read_to_string(root.join("events.jsonl"))
             .unwrap()
@@ -1022,21 +1068,21 @@ mod tests {
             .attempts
             .iter()
             .find(|attempt| attempt.profile_id == "profile-b")
-            .expect("arena candidate");
+            .expect("plan candidate");
         assert_eq!(candidate.verifier_ref.as_deref(), Some("passed"));
         assert_eq!(candidate.reviewer_ref.as_deref(), Some("valid"));
         fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
-    fn conductor_source_ingest_is_idempotent_and_keeps_scorecard_dimensions() {
+    fn undertake_source_ingest_is_idempotent_and_keeps_scorecard_dimensions() {
         let root = fixture_run("complete-20260716");
-        let db = temp("ingest").join("hindsight.sqlite3");
+        let db = temp("ingest").join("afterfact.sqlite3");
         let mut store = Store::open(&db).unwrap();
         let first = ingest_run(&root, &mut store).unwrap();
         let second = ingest_run(&root, &mut store).unwrap();
         assert_eq!(first.runs_written, 1);
-        assert_eq!(second, ConductorIngestReport::default());
+        assert_eq!(second, UndertakeIngestReport::default());
         let conn = rusqlite::Connection::open(&db).unwrap();
         let row: (String, String, String) = conn
             .query_row(
@@ -1052,9 +1098,9 @@ mod tests {
     }
 
     #[test]
-    fn conductor_source_ingest_resumes_with_new_attempts_without_replacing_prior_rows() {
+    fn undertake_source_ingest_resumes_with_new_attempts_without_replacing_prior_rows() {
         let (parent, root) = copied_fixture("interrupted-20260716", "resume");
-        let db = parent.join("hindsight.sqlite3");
+        let db = parent.join("afterfact.sqlite3");
         let mut store = Store::open(&db).unwrap();
         let first = ingest_run(&root, &mut store).unwrap();
         assert_eq!(first.attempts_written, 1);
@@ -1064,10 +1110,14 @@ mod tests {
         manifest["lifecycle"] = Value::String("finished".to_string());
         manifest["updated_at"] = Value::String("2026-07-16T01:02:00Z".to_string());
         manifest["outcome"] = Value::String("passed".to_string());
-        fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
         let target = r#"{"repo":"/fixture/repo","bead":null}"#;
         let events = format!(
-            "{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000003\",\"run_id\":\"interrupted-20260716\",\"seq\":3,\"ts\":\"2026-07-16T01:01:00Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000004\",\"run_id\":\"interrupted-20260716\",\"seq\":4,\"ts\":\"2026-07-16T01:01:10Z\",\"kind\":\"attempt_started\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"running\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000005\",\"run_id\":\"interrupted-20260716\",\"seq\":5,\"ts\":\"2026-07-16T01:01:30Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"conductor/event@1\",\"event_id\":\"interrupted-20260716-000006\",\"run_id\":\"interrupted-20260716\",\"seq\":6,\"ts\":\"2026-07-16T01:02:00Z\",\"kind\":\"run_finished\",\"job\":\"consult\",\"profile_id\":null,\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n"
+            "{{\"schema\":\"undertake/event@2\",\"event_id\":\"interrupted-20260716-000003\",\"run_id\":\"interrupted-20260716\",\"seq\":3,\"ts\":\"2026-07-16T01:01:00Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"undertake/event@2\",\"event_id\":\"interrupted-20260716-000004\",\"run_id\":\"interrupted-20260716\",\"seq\":4,\"ts\":\"2026-07-16T01:01:10Z\",\"kind\":\"attempt_started\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"running\"}}\n{{\"schema\":\"undertake/event@2\",\"event_id\":\"interrupted-20260716-000005\",\"run_id\":\"interrupted-20260716\",\"seq\":5,\"ts\":\"2026-07-16T01:01:30Z\",\"kind\":\"attempt_finished\",\"job\":\"consult\",\"profile_id\":\"profile-consult\",\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n{{\"schema\":\"undertake/event@2\",\"event_id\":\"interrupted-20260716-000006\",\"run_id\":\"interrupted-20260716\",\"seq\":6,\"ts\":\"2026-07-16T01:02:00Z\",\"kind\":\"run_finished\",\"job\":\"consult\",\"profile_id\":null,\"target\":{target},\"artifact_refs\":[],\"outcome\":\"passed\"}}\n"
         );
         fs::OpenOptions::new()
             .append(true)
@@ -1099,11 +1149,11 @@ mod tests {
     }
 
     #[test]
-    fn conductor_source_surfaces_schema_sequence_and_hash_gaps() {
+    fn undertake_source_surfaces_schema_sequence_and_hash_gaps() {
         let (parent, root) = copied_fixture("complete-20260716", "invalid-schema");
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
-        manifest["schema"] = Value::String("conductor/run@2".to_string());
+        manifest["schema"] = Value::String("undertake/run@1".to_string());
         fs::write(
             root.join("manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),

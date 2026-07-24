@@ -1,0 +1,2 @@
+{"schema":"undertake/event@2","event_id":"interrupted-20260716-000001","run_id":"interrupted-20260716","seq":1,"ts":"2026-07-16T01:00:00Z","kind":"run_started","job":"consult","profile_id":null,"target":{"repo":"/fixture/repo","bead":null},"artifact_refs":[],"outcome":"started"}
+{"schema":"undertake/event@2","event_id":"interrupted-20260716-000002","run_id":"interrupted-20260716","seq":2,"ts":"2026-07-16T01:00:10Z","kind":"attempt_started","job":"consult","profile_id":"profile-consult","target":{"repo":"/fixture/repo","bead":null},"artifact_refs":[],"outcome":"running"}

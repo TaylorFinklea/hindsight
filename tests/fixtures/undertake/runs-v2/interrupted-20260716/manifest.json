@@ -1,0 +1,18 @@
+{
+  "schema": "undertake/run@2",
+  "run_id": "interrupted-20260716",
+  "job": "consult",
+  "target": {"repo": "/fixture/repo", "bead": null},
+  "details": {"job": "consult", "state": {}},
+  "created_at": "2026-07-16T01:00:00Z",
+  "updated_at": "2026-07-16T01:00:30Z",
+  "approved_profiles": {"profiles": ["profile-consult"]},
+  "musterroll_roster_artifact": null,
+  "roster_snapshot": {"path": "roster.json", "size_bytes": 33, "sha256": "85b2ac1bded5d70029924e68caf81d17854a44ae4da486c9238599e076a4bcf9"},
+  "roster_policy_sha256": "85b2ac1bded5d70029924e68caf81d17854a44ae4da486c9238599e076a4bcf9",
+  "limits": {"max_attempts": 1},
+  "verifier": {"mechanical": null, "qualitative": "review"},
+  "artifacts": [],
+  "lifecycle": "running",
+  "outcome": null
+}

@@ -80,8 +80,8 @@ pub struct RecapRoots {
     pub harness_deck: PathBuf,
     /// Repository or workspace root scanned for `.beads/interactions.jsonl` (`~/git`).
     pub beads: PathBuf,
-    /// Conductor state root containing `runs/<run-id>` artifacts.
-    pub conductor: PathBuf,
+    /// Undertake state root containing `runs-v2/<run-id>` artifacts.
+    pub undertake: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +159,10 @@ pub fn recap(
     cutoff: Option<i64>,
 ) -> Recap {
     let in_window: Vec<Event> = match cutoff {
-        Some(c) => events.into_iter().filter(|e| event_at_or_after(&e.ts, c)).collect(),
+        Some(c) => events
+            .into_iter()
+            .filter(|e| event_at_or_after(&e.ts, c))
+            .collect(),
         None => events,
     };
 
@@ -242,7 +245,7 @@ pub fn recap(
 
 /// Discover + read + parse every wired source into a flat event stream, with no window
 /// filtering applied. The shared IO shell behind both [`run`] (which tallies,
-/// filters by cutoff, and discards the stream) and hindsight's `events` CLI
+/// filters by cutoff, and discards the stream) and Afterfact's `events` CLI
 /// subcommand (which filters and streams the events as-is instead of
 /// aggregating them).
 #[must_use]
@@ -288,7 +291,13 @@ pub fn run(roots: &RecapRoots, since_raw: &str, now: SystemTime) -> Result<Recap
         Source::HarnessDeck,
         Source::Beads,
     ];
-    Ok(recap(since_raw, events, dynamic_gaps, &scanned, Some(cutoff)))
+    Ok(recap(
+        since_raw,
+        events,
+        dynamic_gaps,
+        &scanned,
+        Some(cutoff),
+    ))
 }
 
 fn scan_claude_code(root: &Path, events: &mut Vec<Event>, gaps: &mut Vec<GapNote>) {
@@ -723,7 +732,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventKind, RawRef, Repo, Tool, Usage, Agent};
+    use crate::event::{Agent, EventKind, RawRef, Repo, Tool, Usage};
     use crate::gaps::GapCode;
     use crate::sources::{claude_code, codex, pi};
     use std::path::Path;
@@ -766,10 +775,7 @@ mod tests {
 
     #[test]
     fn rfc3339_lowercase_z_is_accepted() {
-        assert_eq!(
-            rfc3339_to_epoch("1970-01-01T00:00:00z"),
-            Some(0)
-        );
+        assert_eq!(rfc3339_to_epoch("1970-01-01T00:00:00z"), Some(0));
     }
 
     #[test]
@@ -879,10 +885,20 @@ mod tests {
             ));
         }
         for g in codex_result.gaps {
-            gaps.push(gaps::from_record_gap(Source::Codex, &g.path, g.line, &g.reason));
+            gaps.push(gaps::from_record_gap(
+                Source::Codex,
+                &g.path,
+                g.line,
+                &g.reason,
+            ));
         }
         for g in pi_session.gaps {
-            gaps.push(gaps::from_record_gap(Source::PiSession, &g.path, g.line, &g.reason));
+            gaps.push(gaps::from_record_gap(
+                Source::PiSession,
+                &g.path,
+                g.line,
+                &g.reason,
+            ));
         }
         for g in pi_obs.gaps {
             gaps.push(gaps::from_record_gap(
@@ -941,7 +957,11 @@ mod tests {
         let (events, dynamic_gaps) = fixture_events_and_gaps();
         let r = recap("all", events, dynamic_gaps, &scanned_sources(), Some(0));
 
-        let orders: Vec<u8> = r.per_source.iter().map(|t| source_order(t.source)).collect();
+        let orders: Vec<u8> = r
+            .per_source
+            .iter()
+            .map(|t| source_order(t.source))
+            .collect();
         let mut sorted = orders.clone();
         sorted.sort_unstable();
         assert_eq!(orders, sorted, "per_source must be in stable source order");
@@ -954,8 +974,7 @@ mod tests {
 
         for w in r.per_repo.windows(2) {
             assert!(
-                w[0].events > w[1].events
-                    || (w[0].events == w[1].events && w[0].repo <= w[1].repo),
+                w[0].events > w[1].events || (w[0].events == w[1].events && w[0].repo <= w[1].repo),
                 "per_repo must be events-desc then repo-asc"
             );
         }
@@ -1009,7 +1028,13 @@ mod tests {
         let (events, dynamic_gaps) = fixture_events_and_gaps();
         // A cutoff in the far future excludes every fixture event (invariant #9).
         let future = rfc3339_to_epoch("2099-01-01T00:00:00Z").unwrap();
-        let r = recap("2099", events, dynamic_gaps, &scanned_sources(), Some(future));
+        let r = recap(
+            "2099",
+            events,
+            dynamic_gaps,
+            &scanned_sources(),
+            Some(future),
+        );
 
         assert_eq!(r.total_events, 0, "no event is at/after 2099");
         assert!(r.commits.is_empty());
@@ -1042,15 +1067,16 @@ mod tests {
             agy: manifest.join("tests/fixtures/agy"),
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
-            conductor: manifest.join("tests/fixtures/conductor"),
+            undertake: manifest.join("tests/fixtures/undertake"),
         }
     }
 
     #[test]
     fn run_over_fixture_roots_produces_a_nonempty_recap_with_ledger_gaps() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(
-            u64::try_from(rfc3339_to_epoch("2026-07-02T13:00:00Z").unwrap()).unwrap(),
-        );
+        let now = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                u64::try_from(rfc3339_to_epoch("2026-07-02T13:00:00Z").unwrap()).unwrap(),
+            );
         let r = run(&fixture_roots(), "2020-01-01T00:00:00Z", now).expect("fixture recap run");
 
         assert!(r.total_events > 0, "fixtures must yield events");
@@ -1073,7 +1099,7 @@ mod tests {
             agy: PathBuf::from("/does/not/exist/agy"),
             harness_deck: PathBuf::from("/does/not/exist/harness-deck"),
             beads: PathBuf::from("/does/not/exist/beads"),
-            conductor: PathBuf::from("/does/not/exist/conductor"),
+            undertake: PathBuf::from("/does/not/exist/undertake"),
         };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = run(&roots, "24h", now).expect("missing roots are gaps, not fatal");
@@ -1098,8 +1124,7 @@ mod tests {
         let (events, _gaps) = collect_events(&fixture_roots());
 
         assert!(!events.is_empty(), "fixtures must yield events");
-        let sources: std::collections::HashSet<Source> =
-            events.iter().map(|e| e.source).collect();
+        let sources: std::collections::HashSet<Source> = events.iter().map(|e| e.source).collect();
         assert!(sources.contains(&Source::ClaudeCode));
         assert!(sources.contains(&Source::Codex));
         assert!(sources.contains(&Source::PiSession));
@@ -1121,10 +1146,8 @@ mod tests {
 
     #[test]
     fn collect_events_preserves_records_around_invalid_utf8() {
-        let root = std::env::temp_dir().join(format!(
-            "hindsight-invalid-utf8-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("afterfact-invalid-utf8-{}", std::process::id()));
         let interactions = root.join("repo/.beads/interactions.jsonl");
         fs::create_dir_all(interactions.parent().unwrap()).expect("create fixture root");
 
@@ -1146,7 +1169,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: root.clone(),
-            conductor: missing.clone(),
+            undertake: missing.clone(),
         };
         let (events, gaps) = collect_events(&roots);
 
@@ -1159,10 +1182,9 @@ mod tests {
         assert_eq!(beads_events[1].session_id, "after");
         assert!(gaps.iter().any(|gap| {
             gap.code == GapCode::ParseFailure
-                && gap
-                    .raw_ref
-                    .as_ref()
-                    .is_some_and(|raw| raw.path.ends_with("repo/.beads/interactions.jsonl") && raw.line == 2)
+                && gap.raw_ref.as_ref().is_some_and(|raw| {
+                    raw.path.ends_with("repo/.beads/interactions.jsonl") && raw.line == 2
+                })
                 && gap.detail.contains("malformed JSON")
         }));
 
@@ -1181,17 +1203,12 @@ mod tests {
 
         impl Drop for PermissionGuard {
             fn drop(&mut self) {
-                let _ = fs::set_permissions(
-                    &self.path,
-                    std::fs::Permissions::from_mode(self.mode),
-                );
+                let _ = fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "hindsight-discovery-gap-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("afterfact-discovery-gap-{}", std::process::id()));
         let codex_root = root.join("codex");
         let blocked = codex_root.join("blocked");
         fs::create_dir_all(&blocked).expect("create discovery fixture");
@@ -1221,7 +1238,7 @@ mod tests {
             agy: missing.clone(),
             harness_deck: missing.clone(),
             beads: missing,
-            conductor: PathBuf::from("/does/not/exist/conductor"),
+            undertake: PathBuf::from("/does/not/exist/undertake"),
         };
         let (events, gaps) = collect_events(&roots);
 
@@ -1246,9 +1263,10 @@ mod tests {
 
     #[test]
     fn resolve_cutoff_matches_manual_parse_cutoff_plus_system_time_to_epoch() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(
-            u64::try_from(rfc3339_to_epoch("2026-07-02T13:00:00Z").unwrap()).unwrap(),
-        );
+        let now = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                u64::try_from(rfc3339_to_epoch("2026-07-02T13:00:00Z").unwrap()).unwrap(),
+            );
         let direct = parse_cutoff("24h", system_time_to_epoch(now)).unwrap();
         let via_helper = resolve_cutoff("24h", now).unwrap();
         assert_eq!(direct, via_helper);
@@ -1264,10 +1282,7 @@ mod tests {
 
     #[test]
     fn repo_label_uses_cwd_basename() {
-        assert_eq!(
-            repo_label("/Users/tfinklea/git/hindsight"),
-            "hindsight"
-        );
+        assert_eq!(repo_label("/Users/tfinklea/git/afterfact"), "afterfact");
         assert_eq!(repo_label(""), "<unknown>");
     }
 

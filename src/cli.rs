@@ -1,6 +1,6 @@
 //! Hand-rolled subcommand parsing and exit-code convention.
 //!
-//! Mirror of `harness-conductor/src/cli.rs` — no `clap`, no `getopts`.
+//! Mirror of Undertake's hand-rolled CLI style — no `clap`, no `getopts`.
 //! Exit codes: 0 ok (only the expected fixed-ledger gaps), 1 recap or events
 //! discovered dynamic gaps/parse failures, 2 usage/config error. The recap subcommand
 //! discovers + parses the wired sources, writes a harness-deck report, and
@@ -15,30 +15,32 @@ use std::time::SystemTime;
 use std::{collections::HashMap, path::Path};
 
 use crate::config::{self, Since};
-use hindsight::event::{redacted_tool_summary, Event, Source};
-use hindsight::gaps::{source_label, GapCode, GapNote};
-use hindsight::recap::RecapRoots;
-use hindsight::store::{IntegrityCheck, Store};
+use afterfact::event::{Event, Source, redacted_tool_summary};
+use afterfact::gaps::{GapCode, GapNote, source_label};
+use afterfact::recap::RecapRoots;
+use afterfact::store::{IntegrityCheck, Store};
 use sha2::{Digest, Sha256};
 
-const USAGE: &str = "usage: hindsight [--version] [--help] recap --since <RFC3339|24h|7d>
-       hindsight events --since <RFC3339|24h|7d> [--source <name>] [--schema <hindsight/event@1|hindsight/event@2>] [--unsafe-include-tool-input]
-       hindsight db integrity-check [--path <database>]
-       hindsight db ingest [--path <database>]
-       hindsight db rebuild [--path <database>]
+const USAGE: &str = "usage: afterfact [--version] [--help] recap --since <RFC3339|24h|7d>
+       afterfact events --since <RFC3339|24h|7d> [--source <name>] [--unsafe-include-tool-input]
+       afterfact db integrity-check [--path <database>]
+       afterfact db ingest [--path <database>]
+       afterfact db rebuild [--path <database>]
+       afterfact db migrate --from <legacy-database> --to <new-database>
 
 Subcommands:
   recap    Discover the wired sources, tally events, write a harness-deck report, print its path.
-  events   Stream normalized events as JSONL on stdout. Defaults to hindsight/event@2 envelopes. Pure read: no report is written.
-  db       Manage and ingest the rebuildable derived SQLite index. Defaults to ~/.local/share/hindsight/hindsight.sqlite3.
+  events   Stream normalized afterfact/event@2 envelopes as JSONL on stdout. Pure read: no report is written.
+  db       Manage and ingest the rebuildable derived SQLite index. Defaults to ~/.local/share/afterfact/afterfact.sqlite3.
 
 Options:
   --since <value>                 Required by recap and events. RFC3339 timestamp or relative duration (<N>h|<N>d|<N>m).
   --source <name>                 events only. Filter to one source: claude-code|codex|pi-session|pi-observability|guardian|agy|harness-deck|beads.
-  --schema <name>                 events only. Output schema: hindsight/event@2 (default) or the temporary hindsight/event@1 compatibility shape.
-  --path <database>               db only. Override the default derived SQLite database path.
-  --unsafe-include-tool-input     events only. Include tool.input_summary verbatim for every event kind. Without this flag, input_summary is still redacted-by-risk: commit_evidence keeps its commit message (already public in `git log`; zero incremental disclosure), but every other kind (raw shell commands, prompts, file content) is cleared because it may hold a secret. Prints a warning to stderr.
-  --version                       Print the hindsight version.
+  --path <database>               db integrity-check/ingest/rebuild only. Override the default derived SQLite database path.
+  --from <legacy-database>        db migrate only. Existing Hindsight database opened read-only.
+  --to <new-database>             db migrate only. New Afterfact database path; must not exist.
+  --unsafe-include-tool-input     events only. Include tool.input_summary verbatim for every event kind. Without this flag, input_summary is still redacted-by-risk: commit_evidence keeps its public commit message, but every other kind is cleared because it may hold a secret. Prints a warning to stderr.
+  --version                       Print the afterfact version.
   --help                          Print this message.";
 
 /// Top-level entry point invoked from `main.rs` with `args` already having
@@ -55,7 +57,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--version") => {
-            println!("hindsight {}", env!("CARGO_PKG_VERSION"));
+            println!("afterfact {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("recap") => run_recap(&mut it),
@@ -71,6 +73,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
 
 #[derive(Debug, PartialEq, Eq)]
 enum DbCommand {
+    Migrate { from: PathBuf, to: PathBuf },
     IntegrityCheck(PathBuf),
     Ingest(PathBuf),
     Rebuild(PathBuf),
@@ -89,7 +92,7 @@ fn run_db(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         DbCommand::IntegrityCheck(path) => match Store::integrity_check(&path) {
             Ok(IntegrityCheck::Ok) => {
                 println!(
-                    "hindsight: database integrity check passed: {}",
+                    "afterfact: database integrity check passed: {}",
                     path.display()
                 );
                 ExitCode::SUCCESS
@@ -103,6 +106,20 @@ fn run_db(it: &mut std::vec::IntoIter<String>) -> ExitCode {
             }
             Err(err) => {
                 eprintln!("db: integrity check error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        DbCommand::Migrate { from, to } => match Store::migrate_from(&from, &to) {
+            Ok(()) => {
+                println!(
+                    "afterfact: migrated legacy database {} -> {}",
+                    from.display(),
+                    to.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("db: migration failed: {err}");
                 ExitCode::from(2)
             }
         },
@@ -139,13 +156,17 @@ fn run_store_ingest(mut store: Store, path: &Path, rebuilt: bool) -> ExitCode {
         agy: roots.agy,
         harness_deck: roots.harness_deck,
         beads: roots.beads,
-        conductor: roots.conductor,
+        undertake: roots.undertake,
     };
-    match hindsight::ingest::run(&recap_roots, &mut store) {
+    match afterfact::ingest::run(&recap_roots, &mut store) {
         Ok(report) => {
-            let action = if rebuilt { "rebuilt and ingested" } else { "ingested" };
+            let action = if rebuilt {
+                "rebuilt and ingested"
+            } else {
+                "ingested"
+            };
             println!(
-                "hindsight: {action} derived database: {} ({} files scanned)",
+                "afterfact: {action} derived database: {} ({} files scanned)",
                 path.display(),
                 report.files_scanned
             );
@@ -160,8 +181,29 @@ fn run_store_ingest(mut store: Store, path: &Path, rebuilt: bool) -> ExitCode {
 
 fn parse_db_command(it: &mut std::vec::IntoIter<String>) -> std::result::Result<DbCommand, String> {
     let Some(action) = it.next() else {
-        return Err("expected integrity-check or rebuild".to_string());
+        return Err("expected integrity-check, ingest, rebuild, or migrate".to_string());
     };
+    if action == "migrate" {
+        let mut from = None;
+        let mut to = None;
+        while let Some(arg) = it.next() {
+            let target = match arg.as_str() {
+                "--from" => &mut from,
+                "--to" => &mut to,
+                other => return Err(format!("unknown db migrate argument: {other}")),
+            };
+            if target.is_some() {
+                return Err(format!("duplicate db migrate argument: {arg}"));
+            }
+            let value = it.next().ok_or_else(|| format!("{arg} requires a value"))?;
+            *target = Some(PathBuf::from(value));
+        }
+        return Ok(DbCommand::Migrate {
+            from: from.ok_or_else(|| "db migrate requires --from".to_string())?,
+            to: to.ok_or_else(|| "db migrate requires --to".to_string())?,
+        });
+    }
+
     let mut path: Option<PathBuf> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -192,7 +234,7 @@ fn default_store_path() -> std::result::Result<PathBuf, String> {
         .ok_or_else(|| {
             "HOME is not set; pass --path to choose a database explicitly".to_string()
         })?;
-    Ok(PathBuf::from(home).join(".local/share/hindsight/hindsight.sqlite3"))
+    Ok(PathBuf::from(home).join(".local/share/afterfact/afterfact.sqlite3"))
 }
 
 fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
@@ -239,11 +281,11 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         agy: roots.agy,
         harness_deck: roots.harness_deck,
         beads: roots.beads,
-        conductor: roots.conductor,
+        undertake: roots.undertake,
     };
 
     let now = SystemTime::now();
-    let recap = match hindsight::recap::run(&recap_roots, &since.raw, now) {
+    let recap = match afterfact::recap::run(&recap_roots, &since.raw, now) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("recap: {e}");
@@ -259,7 +301,7 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         }
     };
 
-    println!("hindsight: recap report written to {}", path.display());
+    println!("afterfact: recap report written to {}", path.display());
     println!(
         "  {} events · {} commits · {} gaps (window: {})",
         recap.total_events,
@@ -268,11 +310,7 @@ fn run_recap(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         recap.since,
     );
 
-    let dynamic_count = recap
-        .gaps
-        .iter()
-        .filter(|g| is_dynamic_gap(g.code))
-        .count();
+    let dynamic_count = recap.gaps.iter().filter(|g| is_dynamic_gap(g.code)).count();
     if dynamic_count > 0 {
         eprintln!(
             "recap: {dynamic_count} dynamic gap(s) discovered — see the report's coverage-gaps section"
@@ -295,14 +333,13 @@ fn is_dynamic_gap(code: GapCode) -> bool {
     )
 }
 
-/// `hindsight events` — stream normalized events as JSONL on stdout. Unlike
+/// `afterfact events` — stream normalized events as JSONL on stdout. Unlike
 /// `recap`, this is a pure read: no `deck::publish`, no report directory, no
 /// side effects. stdout carries data only; every diagnostic goes to stderr.
 fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
     let EventsArgs {
         since_raw,
         source_filter,
-        schema,
         include_tool_input,
     } = match parse_events_args(it) {
         Ok(args) => args,
@@ -339,11 +376,11 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         agy: roots.agy,
         harness_deck: roots.harness_deck,
         beads: roots.beads,
-        conductor: roots.conductor,
+        undertake: roots.undertake,
     };
 
     let now = SystemTime::now();
-    let cutoff = match hindsight::recap::resolve_cutoff(&since.raw, now) {
+    let cutoff = match afterfact::recap::resolve_cutoff(&since.raw, now) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("events: {e}");
@@ -358,13 +395,8 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
              forward this output into a third-party or free-trains-input model context"
         );
     }
-    if schema == EventStreamSchema::V1 {
-        eprintln!(
-            "events: hindsight/event@1 compatibility output is temporary; migrate consumers to hindsight/event@2"
-        );
-    }
 
-    let (events, gaps) = hindsight::recap::collect_events(&recap_roots);
+    let (events, gaps) = afterfact::recap::collect_events(&recap_roots);
     let mut events = filter_since(events, cutoff);
     if let Some(source) = source_filter {
         events = filter_source(events, source);
@@ -373,13 +405,12 @@ fn run_events(it: &mut std::vec::IntoIter<String>) -> ExitCode {
         redact_tool_input(&mut events);
     }
 
-    write_event_stream(&events, &gaps, schema)
+    write_event_stream(&events, &gaps, EventStreamSchema::V2)
 }
 
 struct EventsArgs {
     since_raw: String,
     source_filter: Option<Source>,
-    schema: EventStreamSchema,
     include_tool_input: bool,
 }
 
@@ -388,12 +419,9 @@ enum EventsArgsError {
     Usage(String),
 }
 
-fn parse_events_args(
-    it: &mut std::vec::IntoIter<String>,
-) -> Result<EventsArgs, EventsArgsError> {
+fn parse_events_args(it: &mut std::vec::IntoIter<String>) -> Result<EventsArgs, EventsArgsError> {
     let mut since_raw: Option<String> = None;
     let mut source_filter: Option<Source> = None;
-    let mut schema = EventStreamSchema::V2;
     let mut include_tool_input = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -419,26 +447,11 @@ fn parse_events_args(
                 };
                 source_filter = Some(source);
             }
-            "--schema" => {
-                let Some(v) = it.next() else {
-                    return Err(EventsArgsError::Message(
-                        "--schema requires a value".to_string(),
-                    ));
-                };
-                let Some(parsed_schema) = EventStreamSchema::parse(&v) else {
-                    return Err(EventsArgsError::Message(format!(
-                        "events: unknown --schema {v:?} (expected hindsight/event@1 or hindsight/event@2)"
-                    )));
-                };
-                schema = parsed_schema;
-            }
             "--unsafe-include-tool-input" => {
                 include_tool_input = true;
             }
             other => {
-                return Err(EventsArgsError::Usage(format!(
-                    "unknown argument: {other}"
-                )));
+                return Err(EventsArgsError::Usage(format!("unknown argument: {other}")));
             }
         }
     }
@@ -450,7 +463,6 @@ fn parse_events_args(
     Ok(EventsArgs {
         since_raw: raw,
         source_filter,
-        schema,
         include_tool_input,
     })
 }
@@ -475,11 +487,7 @@ fn report_event_gaps(gaps: &[GapNote]) {
     }
 }
 
-fn write_event_stream(
-    events: &[Event],
-    gaps: &[GapNote],
-    schema: EventStreamSchema,
-) -> ExitCode {
+fn write_event_stream(events: &[Event], gaps: &[GapNote], schema: EventStreamSchema) -> ExitCode {
     report_event_gaps(gaps);
 
     let stdout = std::io::stdout();
@@ -506,31 +514,15 @@ fn parse_source(raw: &str) -> Option<Source> {
     serde_json::from_value(serde_json::Value::String(raw.to_string())).ok()
 }
 
-/// Output schemas accepted by the `events` compatibility boundary.
-///
-/// `V1` is intentionally retained only while stream consumers migrate. New
-/// callers must consume the default `V2` envelope and reject any schema tag
-/// they do not recognize before acting on its event data.
+/// Sole active schema emitted by the `events` boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventStreamSchema {
-    V1,
     V2,
 }
 
 impl EventStreamSchema {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "hindsight/event@1" => Some(Self::V1),
-            "hindsight/event@2" => Some(Self::V2),
-            _ => None,
-        }
-    }
-
-    const fn tag(self) -> &'static str {
-        match self {
-            Self::V1 => "hindsight/event@1",
-            Self::V2 => "hindsight/event@2",
-        }
+    const fn tag() -> &'static str {
+        "afterfact/event@2"
     }
 }
 
@@ -555,8 +547,9 @@ struct ArtifactIdentityCache {
 
 impl ArtifactIdentityCache {
     fn get(&mut self, raw_path: &str) -> Result<ArtifactIdentity, String> {
-        let canonical = std::fs::canonicalize(raw_path)
-            .map_err(|err| format!("cannot canonicalize raw source artifact {raw_path:?}: {err}"))?;
+        let canonical = std::fs::canonicalize(raw_path).map_err(|err| {
+            format!("cannot canonicalize raw source artifact {raw_path:?}: {err}")
+        })?;
         self.identities
             .entry(canonical.clone())
             .or_insert_with(|| artifact_identity_from_canonical(&canonical))
@@ -579,7 +572,7 @@ fn event_id(event: &Event) -> Result<String, String> {
 }
 
 /// Identify the canonical source artifact backing an event. This uses the
-/// actual source transcript/report path, never Hindsight's disposable `SQLite`
+/// actual source transcript/report path, never Afterfact's disposable `SQLite`
 /// index. `raw_ref` itself remains unchanged as the exact original path and
 /// record line pointer.
 fn artifact_identity_from_canonical(canonical: &Path) -> Result<ArtifactIdentity, String> {
@@ -600,7 +593,7 @@ fn event_envelope<'a>(
     artifact_cache: &mut ArtifactIdentityCache,
 ) -> Result<EventEnvelopeV2<'a>, String> {
     Ok(EventEnvelopeV2 {
-        schema: EventStreamSchema::V2.tag(),
+        schema: EventStreamSchema::tag(),
         event_id: event_id(event)?,
         event,
         artifact: artifact_cache.get(&event.raw_ref.path)?,
@@ -616,7 +609,7 @@ fn sha256_hex(input: &[u8]) -> String {
 fn filter_since(events: Vec<Event>, cutoff: i64) -> Vec<Event> {
     events
         .into_iter()
-        .filter(|e| hindsight::recap::rfc3339_to_epoch(&e.ts).is_some_and(|ts| ts >= cutoff))
+        .filter(|e| afterfact::recap::rfc3339_to_epoch(&e.ts).is_some_and(|ts| ts >= cutoff))
         .collect()
 }
 
@@ -706,23 +699,17 @@ fn serialize_event(
     schema: EventStreamSchema,
     artifact_cache: &mut ArtifactIdentityCache,
 ) -> Result<String, String> {
-    match schema {
-        EventStreamSchema::V1 => {
-            serde_json::to_string(event).map_err(|err| format!("failed to serialize event: {err}"))
-        }
-        EventStreamSchema::V2 => {
-            let envelope = event_envelope(event, artifact_cache)?;
-            serde_json::to_string(&envelope)
-                .map_err(|err| format!("failed to serialize event envelope: {err}"))
-        }
-    }
+    let _ = schema;
+    let envelope = event_envelope(event, artifact_cache)?;
+    serde_json::to_string(&envelope)
+        .map_err(|err| format!("failed to serialize event envelope: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hindsight::event::{Agent, EventKind, RawRef, Repo, Tool, Usage};
-    use hindsight::recap::{self, RecapRoots};
+    use afterfact::event::{Agent, EventKind, RawRef, Repo, Tool, Usage};
+    use afterfact::recap::{self, RecapRoots};
     use std::path::PathBuf;
 
     fn fixture_roots() -> RecapRoots {
@@ -735,7 +722,7 @@ mod tests {
             agy: manifest.join("tests/fixtures/agy"),
             harness_deck: manifest.join("tests/fixtures/harness-deck"),
             beads: manifest.join("tests/fixtures/beads"),
-            conductor: manifest.join("tests/fixtures/conductor"),
+            undertake: manifest.join("tests/fixtures/undertake"),
         }
     }
 
@@ -778,7 +765,29 @@ mod tests {
             .into_iter(),
         )
         .expect("parse ingest");
-        assert_eq!(ingest, DbCommand::Ingest(PathBuf::from("/tmp/ingest.sqlite3")));
+        assert_eq!(
+            ingest,
+            DbCommand::Ingest(PathBuf::from("/tmp/ingest.sqlite3"))
+        );
+
+        let migrate = parse_db_command(
+            &mut vec![
+                "migrate".to_string(),
+                "--from".to_string(),
+                "/tmp/hindsight.sqlite3".to_string(),
+                "--to".to_string(),
+                "/tmp/afterfact.sqlite3".to_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("parse copy migration");
+        assert_eq!(
+            migrate,
+            DbCommand::Migrate {
+                from: PathBuf::from("/tmp/hindsight.sqlite3"),
+                to: PathBuf::from("/tmp/afterfact.sqlite3"),
+            }
+        );
     }
 
     fn sample_event(source: Source, ts: &str, input_summary: &str) -> Event {
@@ -821,7 +830,10 @@ mod tests {
         assert_eq!(parse_source("claude-code"), Some(Source::ClaudeCode));
         assert_eq!(parse_source("codex"), Some(Source::Codex));
         assert_eq!(parse_source("pi-session"), Some(Source::PiSession));
-        assert_eq!(parse_source("pi-observability"), Some(Source::PiObservability));
+        assert_eq!(
+            parse_source("pi-observability"),
+            Some(Source::PiObservability)
+        );
         assert_eq!(parse_source("guardian"), Some(Source::Guardian));
         assert_eq!(parse_source("agy"), Some(Source::Agy));
         assert_eq!(parse_source("harness-deck"), Some(Source::HarnessDeck));
@@ -879,7 +891,7 @@ mod tests {
     /// blanket redaction (or toward exempting everything) fails loudly.
     #[test]
     fn redact_tool_input_preserves_commit_evidence_message_but_still_clears_tool_call() {
-        let mut commit_event = sample_event(Source::ClaudeCode, "t", "hindsight: fix redaction");
+        let mut commit_event = sample_event(Source::ClaudeCode, "t", "afterfact: fix redaction");
         commit_event.kind = EventKind::CommitEvidence;
         commit_event.tool.name = "git commit".to_string();
 
@@ -895,7 +907,7 @@ mod tests {
         redact_tool_input(&mut events);
 
         assert_eq!(
-            events[0].tool.input_summary, "hindsight: fix redaction",
+            events[0].tool.input_summary, "afterfact: fix redaction",
             "commit_evidence must keep its commit message"
         );
         assert_eq!(events[0].tool.name, "git commit");
@@ -998,7 +1010,7 @@ mod tests {
         assert_eq!(lines.len(), 2, "one line per event");
         for line in &lines {
             let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-            assert_eq!(v["schema"], "hindsight/event@2");
+            assert_eq!(v["schema"], "afterfact/event@2");
             assert!(v["event"].get("ts").is_some());
             assert!(
                 v["event"]["raw_ref"].get("path").is_some(),
@@ -1029,7 +1041,10 @@ mod tests {
         // Allow exactly one write through, then simulate the reader closing
         // the pipe (e.g. `| head -1`) — the point of this test is that no
         // panic occurs and the outcome is BrokenPipe, not Failed.
-        let mut sink = BrokenPipeAfter { allowed: 1, seen: 0 };
+        let mut sink = BrokenPipeAfter {
+            allowed: 1,
+            seen: 0,
+        };
         let outcome = write_events(&events, EventStreamSchema::V2, &mut sink);
         assert_eq!(outcome, EventsWriteOutcome::BrokenPipe);
     }
@@ -1051,11 +1066,18 @@ mod tests {
 
         let wide_cutoff = recap::rfc3339_to_epoch("2020-01-01T00:00:00Z").unwrap();
         let all = filter_since(events.clone(), wide_cutoff);
-        assert_eq!(all.len(), events.len(), "a wide cutoff keeps every fixture event");
+        assert_eq!(
+            all.len(),
+            events.len(),
+            "a wide cutoff keeps every fixture event"
+        );
 
         let future_cutoff = recap::rfc3339_to_epoch("2099-01-01T00:00:00Z").unwrap();
         let none = filter_since(events.clone(), future_cutoff);
-        assert!(none.is_empty(), "a future cutoff excludes every fixture event");
+        assert!(
+            none.is_empty(),
+            "a future cutoff excludes every fixture event"
+        );
 
         let claude_only = filter_source(all, Source::ClaudeCode);
         assert!(!claude_only.is_empty());

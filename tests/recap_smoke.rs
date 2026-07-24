@@ -1,6 +1,6 @@
 //! Gated integration smoke test for the end-to-end recap pipeline.
 //!
-//! Per spec § Invariants 10-11 and the hindsight-v1 fixtures row, the unit
+//! Per the fixture-only source invariant, the unit
 //! test suite is fixture-only — never reads live `~/.claude` / `~/.pi` /
 //! `~/.codex` / `~/.gemini` paths. This file adds a *gated* smoke test that
 //! exercises the full IO + discovery + parse + recap path against the
@@ -9,7 +9,7 @@
 //! pipeline that runs in production assembles the same way the unit tests
 //! do — without leaking the test run into `cargo test` by default.
 //!
-//! Gate: `HINDSIGHT_LIVE_FS_TESTS=1`. Without it, the test returns early
+//! Gate: `AFTERFACT_LIVE_FS_TESTS=1`. Without it, the test returns early
 //! (Rust's idiomatic "skipped" — we don't return a hard error, because the
 //! orchestrator runs `cargo test` without that flag and needs a clean
 //! baseline).
@@ -24,16 +24,16 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use hindsight::event::Source;
-use hindsight::gaps::GapCode;
-use hindsight::recap::{self, RecapRoots};
+use afterfact::event::Source;
+use afterfact::gaps::GapCode;
+use afterfact::recap::{self, RecapRoots};
 
 /// Env var that enables this test; set to `1` to opt in.
-const GATE_ENV: &str = "HINDSIGHT_LIVE_FS_TESTS";
+const GATE_ENV: &str = "AFTERFACT_LIVE_FS_TESTS";
 
 /// Skip the test unless the gate env var is set to `1`.
 ///
-/// Reads `HINDSIGHT_LIVE_FS_TESTS` once per test invocation; if it is unset,
+/// Reads `AFTERFACT_LIVE_FS_TESTS` once per test invocation; if it is unset,
 /// empty, or any value other than `1`, prints a single-line note and returns
 /// early so `cargo test` stays clean by default. The spec names `=1` as the
 /// canonical opt-in; we honor that exactly so a `=0` typo still keeps the
@@ -53,7 +53,7 @@ fn gate_active() -> bool {
 
 /// Build every `RecapRoots` entry for the checked-in synthetic fixture tree.
 ///
-/// `CARGO_MANIFEST_DIR` is the absolute path to the `hindsight` crate root
+/// `CARGO_MANIFEST_DIR` is the absolute path to the `afterfact` crate root
 /// (set by cargo for tests in this package), so the resulting roots are
 /// hermetic — they never point at `~/.claude` / `~/.pi` / `~/.codex` /
 /// `~/.gemini` / `~/.harness` / `~/git` regardless of the host environment.
@@ -68,7 +68,7 @@ fn fixture_roots() -> RecapRoots {
         agy: fixtures.join("agy"),
         harness_deck: fixtures.join("harness-deck"),
         beads: fixtures.join("beads"),
-        conductor: fixtures.join("conductor"),
+        undertake: fixtures.join("undertake"),
     }
 }
 

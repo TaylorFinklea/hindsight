@@ -1,4 +1,4 @@
-# hindsight — Agent Instructions
+# Afterfact — Agent Instructions
 
 Member of the **Guildhall** suite (charter: `~/git/guildhall`). Shared agent
 rules live in `~/AGENTS.md` (tier routing, backlog conventions, shell
@@ -7,8 +7,7 @@ landmines) — read them first.
 ## Handoff
 
 State lives in `.docs/ai/` (roadmap.md, current-state.md, decisions.md).
-The spec is `.docs/ai/phases/hindsight-v1-spec.md` — read the section a bead names
-before working it.
+The historical v1 phase spec remains under `.docs/ai/phases/`; read the section a bead names before working it.
 
 ## Backlog
 

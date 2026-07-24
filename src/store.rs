@@ -1,17 +1,22 @@
-//! Rebuildable `SQLite` index for Hindsight's canonical evidence.
+//! Rebuildable `SQLite` index for Afterfact's canonical evidence.
 //!
 //! The database stores redacted, derived facts and references. Raw harness
 //! artifacts and the append-only observation journal remain canonical files
 //! outside this module.
 
 use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// `SQLite` application identifier for Hindsight databases.
-pub const APPLICATION_ID: u32 = 0x484E_4453;
+/// `SQLite` application identifier for Afterfact databases.
+pub const APPLICATION_ID: u32 = 0x4146_4354;
+
+/// Historical application identifier accepted only by explicit copy migration.
+pub const LEGACY_HINDSIGHT_APPLICATION_ID: u32 = 0x484E_4453;
 
 /// Latest schema version understood by this build.
 pub const SCHEMA_VERSION: u32 = 3;
@@ -19,11 +24,14 @@ pub const SCHEMA_VERSION: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
-    (2, include_str!("../migrations/0002_source_file_checkpoints.sql")),
+    (
+        2,
+        include_str!("../migrations/0002_source_file_checkpoints.sql"),
+    ),
     (3, include_str!("../migrations/0003_conductor_reviewer.sql")),
 ];
 
-/// Error returned when the derived Hindsight store cannot be opened or managed.
+/// Error returned when the derived Afterfact store cannot be opened or managed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
@@ -45,7 +53,7 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Result alias for Hindsight store operations.
+/// Result alias for Afterfact store operations.
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Outcome returned by an `SQLite` integrity check.
@@ -57,7 +65,7 @@ pub enum IntegrityCheck {
     Corrupt(Vec<String>),
 }
 
-/// An open Hindsight derived-state database.
+/// An open Afterfact derived-state database.
 pub struct Store {
     path: PathBuf,
     conn: Connection,
@@ -103,6 +111,155 @@ impl Store {
             remove_if_present(&derived_path)?;
         }
         Self::open(path)
+    }
+
+    /// Copy a legacy Hindsight database into a new Afterfact-owned database.
+    ///
+    /// The source is opened read-only and must remain byte-for-byte unchanged.
+    /// The destination must not exist; a validated staged file is published
+    /// atomically only after its application ID has changed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "copy migration keeps every fail-closed validation and staged publication step in one auditable transaction"
+    )]
+    pub fn migrate_from(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+        let source = source.as_ref();
+        let destination = destination.as_ref();
+        if source == destination {
+            return Err(StoreError::new(
+                "database migration refuses an in-place destination",
+            ));
+        }
+        if !source.is_file() {
+            return Err(StoreError::new(format!(
+                "legacy database does not exist: {}",
+                source.display()
+            )));
+        }
+        if destination.exists() {
+            return Err(StoreError::new(format!(
+                "migration destination already exists: {}",
+                destination.display()
+            )));
+        }
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = sqlite_sidecar_path(source, suffix);
+            if sidecar.exists() {
+                return Err(StoreError::new(format!(
+                    "legacy database is not quiescent; sidecar exists: {}",
+                    sidecar.display()
+                )));
+            }
+        }
+
+        let source_hash = file_sha256(source)?;
+        let source_conn = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|err| StoreError::new(format!("open legacy database read-only: {err}")))?;
+        source_conn
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|err| StoreError::new(format!("set legacy database busy timeout: {err}")))?;
+        let source_application_id = pragma_u32(&source_conn, "application_id")?;
+        if source_application_id != LEGACY_HINDSIGHT_APPLICATION_ID {
+            return Err(StoreError::new(format!(
+                "legacy database has application_id {source_application_id:#x}, expected Hindsight {LEGACY_HINDSIGHT_APPLICATION_ID:#x}"
+            )));
+        }
+        let source_version = pragma_u32(&source_conn, "user_version")?;
+        if source_version == 0 || source_version > SCHEMA_VERSION {
+            return Err(StoreError::new(format!(
+                "legacy database schema version {source_version} is unsupported"
+            )));
+        }
+        ensure_integrity(&source_conn, "legacy database")?;
+        drop(source_conn);
+
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent).map_err(|err| {
+                StoreError::new(format!(
+                    "create migration destination directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let destination_name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("afterfact.sqlite3");
+        let staged = destination.with_file_name(format!(
+            ".{destination_name}.migrate-{}",
+            std::process::id()
+        ));
+        let result = (|| {
+            let mut input = File::open(source)
+                .map_err(|err| StoreError::new(format!("open legacy database for copy: {err}")))?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged)
+                .map_err(|err| StoreError::new(format!("create staged database: {err}")))?;
+            std::io::copy(&mut input, &mut output)
+                .map_err(|err| StoreError::new(format!("copy legacy database: {err}")))?;
+            output
+                .flush()
+                .and_then(|()| output.sync_all())
+                .map_err(|err| StoreError::new(format!("sync staged database: {err}")))?;
+            drop(output);
+            restrict_database_permissions(&staged)?;
+            if file_sha256(&staged)? != source_hash {
+                return Err(StoreError::new(
+                    "legacy database changed while it was copied; source was not migrated",
+                ));
+            }
+
+            let staged_conn = Connection::open(&staged)
+                .map_err(|err| StoreError::new(format!("open staged database: {err}")))?;
+            if pragma_u32(&staged_conn, "application_id")? != LEGACY_HINDSIGHT_APPLICATION_ID
+                || pragma_u32(&staged_conn, "user_version")? != source_version
+            {
+                return Err(StoreError::new(
+                    "staged database identity changed during copy",
+                ));
+            }
+            staged_conn
+                .pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(|err| StoreError::new(format!("set Afterfact application id: {err}")))?;
+            drop(staged_conn);
+
+            match Self::integrity_check(&staged)? {
+                IntegrityCheck::Ok => {}
+                IntegrityCheck::Corrupt(messages) => {
+                    return Err(StoreError::new(format!(
+                        "staged database failed integrity check: {}",
+                        messages.join("; ")
+                    )));
+                }
+            }
+            if file_sha256(source)? != source_hash {
+                return Err(StoreError::new(
+                    "legacy database changed during migration; source was not migrated",
+                ));
+            }
+            fs::hard_link(&staged, destination).map_err(|err| {
+                StoreError::new(format!(
+                    "publish migrated database {}: {err}",
+                    destination.display()
+                ))
+            })?;
+            if let Err(err) = fs::remove_file(&staged) {
+                let _ = fs::remove_file(destination);
+                return Err(StoreError::new(format!(
+                    "remove staged database link: {err}"
+                )));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        result
     }
 
     /// Run `SQLite`'s integrity check without opening the store for writes.
@@ -208,8 +365,7 @@ fn validate_database(conn: &Connection) -> Result<u32> {
     let version = pragma_u32(conn, "user_version")?;
     if application_id != 0 && application_id != APPLICATION_ID {
         return Err(StoreError::new(format!(
-            "store {} has application_id {application_id:#x}, not Hindsight {APPLICATION_ID:#x}",
-            "database"
+            "store database has application_id {application_id:#x}, not Afterfact {APPLICATION_ID:#x}"
         )));
     }
     if version > SCHEMA_VERSION {
@@ -219,7 +375,7 @@ fn validate_database(conn: &Connection) -> Result<u32> {
     }
     if version == 0 && application_id == 0 && has_user_tables(conn)? {
         return Err(StoreError::new(
-            "store database is unrecognized and has no Hindsight application_id",
+            "store database is unrecognized and has no Afterfact application_id",
         ));
     }
     Ok(version)
@@ -251,6 +407,43 @@ fn migrate(conn: &mut Connection, version: u32) -> Result<()> {
     transaction
         .commit()
         .map_err(|err| StoreError::new(format!("commit store migrations: {err}")))
+}
+
+fn ensure_integrity(conn: &Connection, label: &str) -> Result<()> {
+    let mut statement = conn
+        .prepare("PRAGMA integrity_check")
+        .map_err(|err| StoreError::new(format!("{label} integrity check: {err}")))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| StoreError::new(format!("{label} integrity check: {err}")))?;
+    let messages = rows
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| StoreError::new(format!("{label} integrity check: {err}")))?;
+    if messages.len() == 1 && messages[0] == "ok" {
+        Ok(())
+    } else {
+        Err(StoreError::new(format!(
+            "{label} failed integrity check: {}",
+            messages.join("; ")
+        )))
+    }
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)
+        .map_err(|err| StoreError::new(format!("open {} for hashing: {err}", path.display())))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| StoreError::new(format!("hash {}: {err}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn pragma_u32(conn: &Connection, name: &str) -> Result<u32> {
@@ -313,7 +506,7 @@ mod tests {
     fn temp_root(label: &str) -> PathBuf {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "hindsight-store-{label}-{}-{id}",
+            "afterfact-store-{label}-{}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&root).expect("create temporary root");
@@ -323,7 +516,7 @@ mod tests {
     #[test]
     fn empty_database_migrates_to_current_schema_with_rollback_journal() {
         let root = temp_root("migrate");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
 
         let store = Store::open(&db_path).expect("migrate empty database");
 
@@ -360,7 +553,7 @@ mod tests {
     #[test]
     fn version_one_store_migrates_checkpoints_without_losing_existing_rows() {
         let root = temp_root("version-one-checkpoints");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
         let conn = rusqlite::Connection::open(&db_path).expect("create version-one database");
         conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
             .expect("create version-one schema");
@@ -382,7 +575,10 @@ mod tests {
 
         let store = Store::open(&db_path).expect("migrate version-one database");
 
-        assert_eq!(store.schema_version().expect("schema version"), SCHEMA_VERSION);
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
         let (path, checkpoint): (String, String) = store
             .conn
             .query_row(
@@ -392,7 +588,10 @@ mod tests {
             )
             .expect("read migrated source row");
         assert_eq!(path, "/raw/rollout.jsonl");
-        assert!(checkpoint.is_empty(), "migration supplies the parser checkpoint default");
+        assert!(
+            checkpoint.is_empty(),
+            "migration supplies the parser checkpoint default"
+        );
         let event_count: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
@@ -404,9 +603,100 @@ mod tests {
     }
 
     #[test]
+    fn copy_migration_preserves_rows_and_source_bytes_while_changing_owner() {
+        let root = temp_root("legacy-copy");
+        let source = root.join("hindsight.sqlite3");
+        let destination = root.join("afterfact.sqlite3");
+        let conn = rusqlite::Connection::open(&source).expect("create legacy database");
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .expect("create legacy schema");
+        conn.execute_batch(include_str!(
+            "../migrations/0002_source_file_checkpoints.sql"
+        ))
+        .expect("apply legacy checkpoint migration");
+        conn.execute_batch(include_str!("../migrations/0003_conductor_reviewer.sql"))
+            .expect("apply historical reviewer migration");
+        conn.pragma_update(None, "application_id", LEGACY_HINDSIGHT_APPLICATION_ID)
+            .expect("set legacy application id");
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .expect("set current schema version");
+        conn.execute(
+            "INSERT INTO source_files (source, path, fingerprint, size_bytes, cursor, status, updated_at) VALUES ('conductor', '/legacy/run/manifest.json', 'legacy-hash', 42, 42, 'indexed', 'conductor')",
+            [],
+        )
+        .expect("insert historical source row");
+        drop(conn);
+        let source_before = fs::read(&source).expect("read source before migration");
+
+        Store::migrate_from(&source, &destination).expect("copy legacy database");
+
+        assert_eq!(
+            fs::read(&source).expect("read source after migration"),
+            source_before,
+            "source bytes must remain unchanged"
+        );
+        let migrated = Store::open(&destination).expect("open migrated database");
+        assert_eq!(
+            migrated.application_id().expect("application id"),
+            APPLICATION_ID
+        );
+        assert_eq!(
+            migrated.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
+        let historical_row: (String, String, String) = migrated
+            .conn
+            .query_row(
+                "SELECT source, path, updated_at FROM source_files WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read preserved historical row");
+        assert_eq!(
+            historical_row,
+            (
+                "conductor".to_string(),
+                "/legacy/run/manifest.json".to_string(),
+                "conductor".to_string()
+            )
+        );
+        drop(migrated);
+        fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    #[test]
+    fn copy_migration_refuses_in_place_existing_wrong_owner_and_corrupt_inputs() {
+        let root = temp_root("legacy-refusals");
+        let wrong_owner = root.join("afterfact-source.sqlite3");
+        drop(Store::open(&wrong_owner).expect("create Afterfact-owned source"));
+
+        let in_place = Store::migrate_from(&wrong_owner, &wrong_owner)
+            .expect_err("in-place migration must fail");
+        assert!(in_place.to_string().contains("in-place"));
+
+        let existing = root.join("existing.sqlite3");
+        fs::write(&existing, b"occupied").expect("create existing destination");
+        let existing_error = Store::migrate_from(&wrong_owner, &existing)
+            .expect_err("existing destination must fail");
+        assert!(existing_error.to_string().contains("already exists"));
+
+        let wrong_owner_error = Store::migrate_from(&wrong_owner, root.join("wrong-owner.sqlite3"))
+            .expect_err("Afterfact source must not be treated as legacy input");
+        assert!(wrong_owner_error.to_string().contains("expected Hindsight"));
+
+        let corrupt = root.join("corrupt-legacy.sqlite3");
+        fs::write(&corrupt, b"not sqlite").expect("create corrupt source");
+        let corrupt_error = Store::migrate_from(&corrupt, root.join("corrupt-output.sqlite3"))
+            .expect_err("corrupt source must fail");
+        assert!(!corrupt_error.to_string().is_empty());
+
+        fs::remove_dir_all(root).expect("remove temporary root");
+    }
+
+    #[test]
     fn unsupported_newer_schema_fails_closed_without_downgrading() {
         let root = temp_root("newer-schema");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
         let conn = rusqlite::Connection::open(&db_path).expect("create future database");
         let journal_mode: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -439,7 +729,7 @@ mod tests {
     #[test]
     fn integrity_check_reports_a_corrupt_database() {
         let root = temp_root("corrupt");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
         fs::write(&db_path, b"not a sqlite database").expect("write corrupt database");
 
         let result = Store::integrity_check(&db_path).expect("run integrity check");
@@ -451,7 +741,7 @@ mod tests {
     #[test]
     fn rebuild_removes_only_derived_database_state_not_observation_journal() {
         let root = temp_root("rebuild");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
         let journal_path = root.join("observations.jsonl");
         fs::write(&journal_path, b"{\"id\":\"human-observation\"}\n")
             .expect("write canonical observation journal");
@@ -484,7 +774,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_root("permissions");
-        let db_path = root.join("hindsight.sqlite3");
+        let db_path = root.join("afterfact.sqlite3");
         let store = Store::open(&db_path).expect("create database");
 
         let mode = fs::metadata(&db_path)
