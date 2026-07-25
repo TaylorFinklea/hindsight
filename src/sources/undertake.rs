@@ -192,6 +192,45 @@ struct Manifest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct PlanExecution {
+    profile_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlanInvocation {
+    role: String,
+    stage: String,
+    execution: PlanExecution,
+    attempt: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AttemptKey {
+    Profile(String),
+    Plan {
+        role: String,
+        stage: String,
+        attempt: u64,
+    },
+}
+
+impl fmt::Display for AttemptKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Profile(profile_id) => write!(formatter, "profile_id {profile_id:?}"),
+            Self::Plan {
+                role,
+                stage,
+                attempt,
+            } => write!(
+                formatter,
+                "plan invocation role {role:?}, stage {stage:?}, attempt {attempt}"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct RunEvent {
     event_id: String,
     run_id: String,
@@ -204,6 +243,7 @@ struct RunEvent {
     #[serde(default)]
     artifact_refs: Vec<ArtifactRef>,
     outcome: Option<String>,
+    plan_invocation: Option<PlanInvocation>,
 }
 
 struct AttemptBuilder {
@@ -625,109 +665,87 @@ fn derive_attempts(
     result: &mut UndertakeParseResult,
 ) {
     let mut builders = Vec::<AttemptBuilder>::new();
-    let mut active = HashMap::<String, usize>::new();
+    let mut active = HashMap::<AttemptKey, usize>::new();
     for (event, line) in events {
-        let profile = event.profile_id.clone();
         let mut artifact_attempt = None;
-        if event.kind == "attempt_started" {
-            let Some(profile_id) = profile.clone() else {
-                result.gaps.push(gap(
-                    &run_dir.join("events.jsonl"),
-                    *line,
-                    "attempt_started is missing profile_id",
-                ));
-                continue;
+        let attempt_identity =
+            if matches!(event.kind.as_str(), "attempt_started" | "attempt_finished") {
+                match event_attempt_identity(event) {
+                    Ok(identity) => identity,
+                    Err(reason) => {
+                        result
+                            .gaps
+                            .push(gap(&run_dir.join("events.jsonl"), *line, reason));
+                        None
+                    }
+                }
+            } else {
+                None
             };
-            if active.contains_key(&profile_id) {
-                result.gaps.push(gap(
-                    &run_dir.join("events.jsonl"),
-                    *line,
-                    format!("attempt_started repeats active profile_id {profile_id:?}"),
-                ));
+        let attempt_profile = attempt_identity.as_ref().map(|(_, profile_id)| *profile_id);
+
+        if event.kind == "attempt_started" {
+            if let Some((key, profile_id)) = attempt_identity.as_ref() {
+                if active.contains_key(key) {
+                    result.gaps.push(gap(
+                        &run_dir.join("events.jsonl"),
+                        *line,
+                        format!("attempt_started repeats active {key}"),
+                    ));
+                }
+                let id = format!("{}-attempt-{:03}", manifest.run_id, builders.len() + 1);
+                builders.push(AttemptBuilder {
+                    attempt: UndertakeAttempt {
+                        id: id.clone(),
+                        run_id: manifest.run_id.clone(),
+                        profile_id: (*profile_id).to_string(),
+                        job: manifest.job.clone(),
+                        started_at: event.ts.clone(),
+                        completed_at: None,
+                        outcome: event.outcome.clone(),
+                        verifier_ref: None,
+                        reviewer_ref: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        task_tier: None,
+                        complexity: None,
+                    },
+                });
+                active.insert(key.clone(), builders.len() - 1);
+                artifact_attempt = builders.last().map(|builder| builder.attempt.id.clone());
             }
-            let id = format!("{}-attempt-{:03}", manifest.run_id, builders.len() + 1);
-            builders.push(AttemptBuilder {
-                attempt: UndertakeAttempt {
-                    id: id.clone(),
-                    run_id: manifest.run_id.clone(),
-                    profile_id: profile_id.clone(),
-                    job: manifest.job.clone(),
-                    started_at: event.ts.clone(),
-                    completed_at: None,
-                    outcome: event.outcome.clone(),
-                    verifier_ref: None,
-                    reviewer_ref: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cost_usd: None,
-                    task_tier: None,
-                    complexity: None,
-                },
-            });
-            active.insert(profile_id, builders.len() - 1);
-            artifact_attempt = builders.last().map(|builder| builder.attempt.id.clone());
-        } else if let Some(profile_id) = profile {
-            let index = active.get(&profile_id).copied();
-            match event.kind.as_str() {
-                "attempt_finished" => {
-                    if let Some(index) = index {
-                        artifact_attempt = Some(builders[index].attempt.id.clone());
-                        builders[index].attempt.completed_at = Some(event.ts.clone());
-                        builders[index].attempt.outcome.clone_from(&event.outcome);
-                        active.remove(&profile_id);
-                    } else {
-                        result.gaps.push(gap(
-                            &run_dir.join("events.jsonl"),
-                            *line,
-                            format!("attempt_finished has no active profile_id {profile_id:?}"),
-                        ));
-                    }
+        } else if event.kind == "attempt_finished" {
+            if let Some((key, _)) = attempt_identity.as_ref() {
+                if let Some(index) = active.get(key).copied() {
+                    artifact_attempt = Some(builders[index].attempt.id.clone());
+                    builders[index].attempt.completed_at = Some(event.ts.clone());
+                    builders[index].attempt.outcome.clone_from(&event.outcome);
+                    active.remove(key);
+                } else {
+                    result.gaps.push(gap(
+                        &run_dir.join("events.jsonl"),
+                        *line,
+                        format!("attempt_finished has no active {key}"),
+                    ));
                 }
-                "verify_finished" => {
-                    if let Some(index) =
-                        index.or_else(|| latest_attempt(&builders, Some(profile_id.as_str())))
-                    {
-                        artifact_attempt = Some(builders[index].attempt.id.clone());
-                        builders[index]
-                            .attempt
-                            .verifier_ref
-                            .clone_from(&event.outcome);
-                    } else {
-                        result.gaps.push(gap(
-                            &run_dir.join("events.jsonl"),
-                            *line,
-                            format!("verify_finished has no attempt for profile_id {profile_id:?}"),
-                        ));
-                    }
-                }
-                "review_finished" => {
-                    if let Some(index) = index
-                        .or_else(|| latest_attempt(&builders, Some(profile_id.as_str())))
-                        .or_else(|| latest_attempt(&builders, None))
-                    {
-                        artifact_attempt = Some(builders[index].attempt.id.clone());
-                        builders[index]
-                            .attempt
-                            .reviewer_ref
-                            .clone_from(&event.outcome);
-                    } else {
-                        result.gaps.push(gap(
-                            &run_dir.join("events.jsonl"),
-                            *line,
-                            "review_finished has no attempt",
-                        ));
-                    }
-                }
-                _ => {}
             }
-        } else if matches!(event.kind.as_str(), "attempt_finished") {
-            result.gaps.push(gap(
-                &run_dir.join("events.jsonl"),
-                *line,
-                "attempt_finished is missing profile_id",
-            ));
         } else if matches!(event.kind.as_str(), "verify_finished" | "review_finished") {
-            if let Some(index) = latest_attempt(&builders, None) {
+            let profile_id = event.profile_id.as_deref();
+            let active_index = profile_id.and_then(|profile_id| {
+                active
+                    .values()
+                    .copied()
+                    .find(|index| builders[*index].attempt.profile_id.as_str() == profile_id)
+            });
+            let index = if event.kind == "verify_finished" {
+                active_index.or_else(|| latest_attempt(&builders, profile_id))
+            } else {
+                active_index
+                    .or_else(|| latest_attempt(&builders, profile_id))
+                    .or_else(|| latest_attempt(&builders, None))
+            };
+            if let Some(index) = index {
                 artifact_attempt = Some(builders[index].attempt.id.clone());
                 if event.kind == "verify_finished" {
                     builders[index]
@@ -741,15 +759,22 @@ fn derive_attempts(
                         .clone_from(&event.outcome);
                 }
             } else {
-                result.gaps.push(gap(
-                    &run_dir.join("events.jsonl"),
-                    *line,
-                    format!("{} has no attempt", event.kind),
-                ));
+                let reason = if event.kind == "verify_finished" {
+                    profile_id.map_or_else(
+                        || "verify_finished has no attempt".to_string(),
+                        |profile_id| {
+                            format!("verify_finished has no attempt for profile_id {profile_id:?}")
+                        },
+                    )
+                } else {
+                    "review_finished has no attempt".to_string()
+                };
+                result
+                    .gaps
+                    .push(gap(&run_dir.join("events.jsonl"), *line, reason));
             }
         }
-        if matches!(event.kind.as_str(), "attempt_started" | "attempt_finished")
-            && let Some(profile_id) = event.profile_id.as_deref()
+        if let Some(profile_id) = attempt_profile
             && !manifest
                 .approved_profiles
                 .profiles
@@ -791,6 +816,64 @@ fn derive_attempts(
         .into_iter()
         .map(|builder| builder.attempt)
         .collect();
+}
+
+fn event_attempt_identity(event: &RunEvent) -> Result<Option<(AttemptKey, &str)>, String> {
+    if event.job != "plan" {
+        let profile_id = event
+            .profile_id
+            .as_deref()
+            .ok_or_else(|| format!("{} is missing profile_id", event.kind))?;
+        return Ok(Some((
+            AttemptKey::Profile(profile_id.to_string()),
+            profile_id,
+        )));
+    }
+
+    if let Some(invocation) = event.plan_invocation.as_ref() {
+        let profile_id = invocation.execution.profile_id.as_str();
+        if invocation.role.trim().is_empty()
+            || invocation.stage.trim().is_empty()
+            || invocation.attempt == 0
+            || profile_id.trim().is_empty()
+        {
+            return Err(format!(
+                "{} has incomplete plan_invocation identity",
+                event.kind
+            ));
+        }
+        if event
+            .profile_id
+            .as_deref()
+            .is_some_and(|outer_profile| outer_profile != profile_id)
+        {
+            return Err(format!(
+                "{} profile_id does not match plan_invocation execution",
+                event.kind
+            ));
+        }
+        return Ok(Some((
+            AttemptKey::Plan {
+                role: invocation.role.clone(),
+                stage: invocation.stage.clone(),
+                attempt: invocation.attempt,
+            },
+            profile_id,
+        )));
+    }
+
+    if matches!(
+        (event.kind.as_str(), event.outcome.as_deref()),
+        ("attempt_started", Some("planner_authoring"))
+            | ("attempt_finished", Some("plan_document_ready"))
+    ) {
+        Ok(None)
+    } else {
+        Err(format!(
+            "{} is missing plan_invocation identity",
+            event.kind
+        ))
+    }
 }
 
 fn latest_attempt(builders: &[AttemptBuilder], profile_id: Option<&str>) -> Option<usize> {
@@ -997,6 +1080,87 @@ mod tests {
         let root = parent.join(run_id);
         copy_dir(&fixture_run(run_id), &root);
         (parent, root)
+    }
+    fn update_event(root: &Path, index: usize, update: impl FnOnce(&mut Value)) {
+        let events_path = root.join("events.jsonl");
+        let mut lines = fs::read_to_string(&events_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut event: Value = serde_json::from_str(&lines[index]).unwrap();
+        update(&mut event);
+        lines[index] = serde_json::to_string(&event).unwrap();
+        fs::write(events_path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn plan_wrapper_lifecycle_events_do_not_create_schema_gaps() {
+        let result = parse_run_dir(&fixture_run("plan-wrapper-lifecycle"));
+
+        assert!(result.gaps.is_empty(), "{:?}", result.gaps);
+    }
+
+    #[test]
+    fn plan_wrapper_lifecycle_materializes_only_model_invocations() {
+        let result = parse_run_dir(&fixture_run("plan-wrapper-lifecycle"));
+        let profiles = result
+            .attempts
+            .iter()
+            .map(|attempt| attempt.profile_id.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            profiles,
+            [
+                "anthropic--omp--claude-opus-4-8--max",
+                "ollama-cloud--omp--glm-5.2--max",
+                "openai-codex--omp--gpt-5.6-sol--xhigh",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_source_rejects_duplicate_active_model_invocation() {
+        let (parent, root) = copied_fixture("plan-wrapper-lifecycle", "duplicate-plan-invocation");
+        update_event(&root, 3, |event| {
+            event["kind"] = Value::String("attempt_started".to_string());
+            event["outcome"] = Value::String("started".to_string());
+        });
+
+        let result = parse_run_dir(&root);
+
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|gap| gap.reason.contains("repeats active")),
+            "{:?}",
+            result.gaps
+        );
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn plan_source_rejects_model_invocation_missing_identity() {
+        let (parent, root) =
+            copied_fixture("plan-wrapper-lifecycle", "missing-plan-invocation-identity");
+        update_event(&root, 2, |event| {
+            event.as_object_mut().unwrap().remove("profile_id");
+            event.as_object_mut().unwrap().remove("plan_invocation");
+        });
+
+        let result = parse_run_dir(&root);
+
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|gap| gap.reason.contains("attempt_started is missing")),
+            "{:?}",
+            result.gaps
+        );
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

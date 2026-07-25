@@ -1,0 +1,26 @@
+{
+  "schema": "undertake/run@2",
+  "run_id": "plan-wrapper-lifecycle",
+  "job": "plan",
+  "target": {"repo": "/fixture/repo"},
+  "details": {"job": "plan"},
+  "created_at": "2026-07-25T01:14:01Z",
+  "updated_at": "2026-07-25T01:35:19Z",
+  "approved_profiles": {
+    "profiles": [
+      "anthropic--omp--claude-opus-4-8--max",
+      "ollama-cloud--omp--glm-5.2--max",
+      "openai-codex--omp--gpt-5.6-sol--xhigh"
+    ]
+  },
+  "roster_snapshot": {
+    "path": "roster.json",
+    "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+  },
+  "roster_policy_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "limits": {},
+  "verifier": {},
+  "artifacts": [],
+  "lifecycle": "finished",
+  "outcome": "accepted"
+}

@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(second.events_written, 0);
         assert_eq!(second.files_appended, 0);
         assert_eq!(second.files_replayed, 0);
-        assert_eq!(first_counts.0, 17);
+        assert_eq!(first_counts.0, 18);
         let conn = Connection::open(store.path()).expect("open Undertake fixture store");
         let runs: i64 = conn
             .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
@@ -996,7 +996,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("Undertake coverage gaps");
-        assert_eq!((runs, attempts, artifacts), (4, 5, 6));
+        assert_eq!((runs, attempts, artifacts), (5, 8, 7));
         assert!(
             undertake_gaps >= 1,
             "schema-invalid fixture must leave a gap"
