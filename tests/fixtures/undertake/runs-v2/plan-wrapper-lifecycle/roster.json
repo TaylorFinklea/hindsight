@@ -1,1 +1,20 @@
-{}
+{
+  "schema": "musterroll/roster@2",
+  "profiles": [
+    {
+      "profile_id": "anthropic--omp--claude-opus-4-8--max",
+      "provider_id": "anthropic",
+      "harness": "omp"
+    },
+    {
+      "profile_id": "ollama-cloud--omp--glm-5.2--max",
+      "provider_id": "ollama-cloud",
+      "harness": "omp"
+    },
+    {
+      "profile_id": "openai-codex--omp--gpt-5.6-sol--xhigh",
+      "provider_id": "openai-codex",
+      "harness": "omp"
+    }
+  ]
+}

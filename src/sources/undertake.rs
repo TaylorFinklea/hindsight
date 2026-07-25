@@ -53,6 +53,10 @@ pub struct UndertakeAttempt {
     pub run_id: String,
     /// Opaque Musterroll profile ID.
     pub profile_id: String,
+    /// Provider identity from typed Undertake execution evidence.
+    pub provider: Option<String>,
+    /// Harness identity resolved from the copied Musterroll roster.
+    pub harness: Option<String>,
     /// Job dimension copied from the run.
     pub job: String,
     /// Attempt start timestamp.
@@ -191,9 +195,23 @@ struct Manifest {
     outcome: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RosterSnapshot {
+    #[serde(default)]
+    profiles: Vec<RosterProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RosterProfile {
+    profile_id: String,
+    provider_id: String,
+    harness: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct PlanExecution {
     profile_id: String,
+    provider_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -212,6 +230,13 @@ enum AttemptKey {
         stage: String,
         attempt: u64,
     },
+}
+
+struct AttemptIdentity<'a> {
+    key: AttemptKey,
+    profile_id: &'a str,
+    provider: Option<&'a str>,
+    harness: Option<&'a str>,
 }
 
 impl fmt::Display for AttemptKey {
@@ -543,7 +568,14 @@ pub fn parse_run_dir(run_dir: &Path) -> UndertakeParseResult {
             .gaps
             .push(gap(&events_path, *line, "run_finished is missing outcome"));
     }
-    derive_attempts(&manifest, &events, run_dir, &mut result);
+    let roster = manifest
+        .roster_snapshot
+        .as_ref()
+        .and_then(|artifact| {
+            read_json::<RosterSnapshot>(&run_dir.join(&artifact.path), &mut result.gaps)
+        })
+        .unwrap_or_default();
+    derive_attempts(&manifest, &events, &roster, run_dir, &mut result);
     result
 }
 
@@ -636,12 +668,12 @@ pub fn ingest_run(
     for attempt in &parsed.attempts {
         report.attempts_written += transaction
             .execute(
-                "INSERT OR IGNORE INTO attempts (id, run_id, profile_id, job_kind, task_tier, complexity, started_at, completed_at, outcome, verifier_ref, reviewer_ref, input_tokens, output_tokens, cost_usd) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![attempt.id, attempt.run_id, attempt.profile_id, attempt.job, attempt.task_tier, attempt.complexity, attempt.started_at, attempt.completed_at, attempt.outcome, attempt.verifier_ref, attempt.reviewer_ref, attempt.input_tokens, attempt.output_tokens, attempt.cost_usd],
+                "INSERT OR IGNORE INTO attempts (id, run_id, profile_id, provider, harness, job_kind, task_tier, complexity, started_at, completed_at, outcome, verifier_ref, reviewer_ref, input_tokens, output_tokens, cost_usd) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![attempt.id, attempt.run_id, attempt.profile_id, attempt.provider, attempt.harness, attempt.job, attempt.task_tier, attempt.complexity, attempt.started_at, attempt.completed_at, attempt.outcome, attempt.verifier_ref, attempt.reviewer_ref, attempt.input_tokens, attempt.output_tokens, attempt.cost_usd],
             )?;
         transaction.execute(
-            "UPDATE attempts SET profile_id = ?3, job_kind = ?4, task_tier = ?5, complexity = ?6, started_at = ?7, completed_at = ?8, outcome = ?9, verifier_ref = ?10, reviewer_ref = ?11, input_tokens = ?12, output_tokens = ?13, cost_usd = ?14 WHERE id = ?1 AND run_id = ?2",
-            params![attempt.id, attempt.run_id, attempt.profile_id, attempt.job, attempt.task_tier, attempt.complexity, attempt.started_at, attempt.completed_at, attempt.outcome, attempt.verifier_ref, attempt.reviewer_ref, attempt.input_tokens, attempt.output_tokens, attempt.cost_usd],
+            "UPDATE attempts SET profile_id = ?3, provider = ?4, harness = ?5, job_kind = ?6, task_tier = ?7, complexity = ?8, started_at = ?9, completed_at = ?10, outcome = ?11, verifier_ref = ?12, reviewer_ref = ?13, input_tokens = ?14, output_tokens = ?15, cost_usd = ?16 WHERE id = ?1 AND run_id = ?2",
+            params![attempt.id, attempt.run_id, attempt.profile_id, attempt.provider, attempt.harness, attempt.job, attempt.task_tier, attempt.complexity, attempt.started_at, attempt.completed_at, attempt.outcome, attempt.verifier_ref, attempt.reviewer_ref, attempt.input_tokens, attempt.output_tokens, attempt.cost_usd],
         )?;
     }
     for artifact in &parsed.artifacts {
@@ -661,6 +693,7 @@ pub fn ingest_run(
 fn derive_attempts(
     manifest: &Manifest,
     events: &[(RunEvent, u64)],
+    roster: &RosterSnapshot,
     run_dir: &Path,
     result: &mut UndertakeParseResult,
 ) {
@@ -670,7 +703,7 @@ fn derive_attempts(
         let mut artifact_attempt = None;
         let attempt_identity =
             if matches!(event.kind.as_str(), "attempt_started" | "attempt_finished") {
-                match event_attempt_identity(event) {
+                match event_attempt_identity(event, roster) {
                     Ok(identity) => identity,
                     Err(reason) => {
                         result
@@ -682,15 +715,17 @@ fn derive_attempts(
             } else {
                 None
             };
-        let attempt_profile = attempt_identity.as_ref().map(|(_, profile_id)| *profile_id);
+        let attempt_profile = attempt_identity
+            .as_ref()
+            .map(|identity| identity.profile_id);
 
         if event.kind == "attempt_started" {
-            if let Some((key, profile_id)) = attempt_identity.as_ref() {
-                if active.contains_key(key) {
+            if let Some(identity) = attempt_identity.as_ref() {
+                if active.contains_key(&identity.key) {
                     result.gaps.push(gap(
                         &run_dir.join("events.jsonl"),
                         *line,
-                        format!("attempt_started repeats active {key}"),
+                        format!("attempt_started repeats active {}", identity.key),
                     ));
                 }
                 let id = format!("{}-attempt-{:03}", manifest.run_id, builders.len() + 1);
@@ -698,7 +733,9 @@ fn derive_attempts(
                     attempt: UndertakeAttempt {
                         id: id.clone(),
                         run_id: manifest.run_id.clone(),
-                        profile_id: (*profile_id).to_string(),
+                        profile_id: identity.profile_id.to_string(),
+                        provider: identity.provider.map(str::to_string),
+                        harness: identity.harness.map(str::to_string),
                         job: manifest.job.clone(),
                         started_at: event.ts.clone(),
                         completed_at: None,
@@ -712,21 +749,21 @@ fn derive_attempts(
                         complexity: None,
                     },
                 });
-                active.insert(key.clone(), builders.len() - 1);
+                active.insert(identity.key.clone(), builders.len() - 1);
                 artifact_attempt = builders.last().map(|builder| builder.attempt.id.clone());
             }
         } else if event.kind == "attempt_finished" {
-            if let Some((key, _)) = attempt_identity.as_ref() {
-                if let Some(index) = active.get(key).copied() {
+            if let Some(identity) = attempt_identity.as_ref() {
+                if let Some(index) = active.get(&identity.key).copied() {
                     artifact_attempt = Some(builders[index].attempt.id.clone());
                     builders[index].attempt.completed_at = Some(event.ts.clone());
                     builders[index].attempt.outcome.clone_from(&event.outcome);
-                    active.remove(key);
+                    active.remove(&identity.key);
                 } else {
                     result.gaps.push(gap(
                         &run_dir.join("events.jsonl"),
                         *line,
-                        format!("attempt_finished has no active {key}"),
+                        format!("attempt_finished has no active {}", identity.key),
                     ));
                 }
             }
@@ -818,20 +855,36 @@ fn derive_attempts(
         .collect();
 }
 
-fn event_attempt_identity(event: &RunEvent) -> Result<Option<(AttemptKey, &str)>, String> {
+fn event_attempt_identity<'a>(
+    event: &'a RunEvent,
+    roster: &'a RosterSnapshot,
+) -> Result<Option<AttemptIdentity<'a>>, String> {
     if event.job != "plan" {
         let profile_id = event
             .profile_id
             .as_deref()
             .ok_or_else(|| format!("{} is missing profile_id", event.kind))?;
-        return Ok(Some((
-            AttemptKey::Profile(profile_id.to_string()),
+        return Ok(Some(AttemptIdentity {
+            key: AttemptKey::Profile(profile_id.to_string()),
             profile_id,
-        )));
+            provider: None,
+            harness: None,
+        }));
     }
 
     if let Some(invocation) = event.plan_invocation.as_ref() {
         let profile_id = invocation.execution.profile_id.as_str();
+        let provider_id = invocation
+            .execution
+            .provider_id
+            .as_deref()
+            .filter(|provider_id| !provider_id.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{} plan_invocation execution is missing provider_id",
+                    event.kind
+                )
+            })?;
         if invocation.role.trim().is_empty()
             || invocation.stage.trim().is_empty()
             || invocation.attempt == 0
@@ -852,14 +905,38 @@ fn event_attempt_identity(event: &RunEvent) -> Result<Option<(AttemptKey, &str)>
                 event.kind
             ));
         }
-        return Ok(Some((
-            AttemptKey::Plan {
+        let roster_profile = roster
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_id == profile_id)
+            .ok_or_else(|| {
+                format!(
+                    "{} plan_invocation profile_id {profile_id:?} is missing from copied roster",
+                    event.kind
+                )
+            })?;
+        if roster_profile.provider_id != provider_id {
+            return Err(format!(
+                "{} plan_invocation provider_id {provider_id:?} does not match copied roster provider_id {:?}",
+                event.kind, roster_profile.provider_id
+            ));
+        }
+        if roster_profile.harness.trim().is_empty() {
+            return Err(format!(
+                "{} copied roster profile {profile_id:?} is missing harness",
+                event.kind
+            ));
+        }
+        return Ok(Some(AttemptIdentity {
+            key: AttemptKey::Plan {
                 role: invocation.role.clone(),
                 stage: invocation.stage.clone(),
                 attempt: invocation.attempt,
             },
             profile_id,
-        )));
+            provider: Some(provider_id),
+            harness: Some(roster_profile.harness.as_str()),
+        }));
     }
 
     if matches!(
@@ -1118,6 +1195,88 @@ mod tests {
                 "openai-codex--omp--gpt-5.6-sol--xhigh",
             ]
         );
+    }
+
+    #[test]
+    fn plan_invocation_ingest_persists_typed_provider_and_roster_harness() {
+        let root = fixture_run("plan-wrapper-lifecycle");
+        let db = temp("plan-invocation-identity").join("afterfact.sqlite3");
+        let mut store = Store::open(&db).unwrap();
+        ingest_run(&root, &mut store).unwrap();
+        let identities = {
+            let mut statement = store
+                .connection_mut()
+                .prepare(
+                    "SELECT provider, harness FROM attempts \
+                     WHERE run_id = 'plan-wrapper-lifecycle' ORDER BY started_at",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        assert_eq!(
+            identities,
+            [
+                ("anthropic".to_string(), "omp".to_string()),
+                ("ollama-cloud".to_string(), "omp".to_string()),
+                ("openai-codex".to_string(), "omp".to_string()),
+            ]
+        );
+        fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn plan_source_rejects_invocation_missing_provider_identity() {
+        let (parent, root) =
+            copied_fixture("plan-wrapper-lifecycle", "missing-plan-provider-identity");
+        update_event(&root, 2, |event| {
+            event["plan_invocation"]["execution"]
+                .as_object_mut()
+                .unwrap()
+                .remove("provider_id");
+        });
+
+        let result = parse_run_dir(&root);
+
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|gap| gap.reason.contains("provider_id")),
+            "{:?}",
+            result.gaps
+        );
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn plan_source_rejects_invocation_provider_mismatched_with_roster() {
+        let (parent, root) = copied_fixture(
+            "plan-wrapper-lifecycle",
+            "mismatched-plan-provider-identity",
+        );
+        update_event(&root, 2, |event| {
+            event["plan_invocation"]["execution"]["provider_id"] =
+                Value::String("wrong-provider".to_string());
+        });
+
+        let result = parse_run_dir(&root);
+
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|gap| gap.reason.contains("provider_id")),
+            "{:?}",
+            result.gaps
+        );
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

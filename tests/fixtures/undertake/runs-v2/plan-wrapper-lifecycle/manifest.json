@@ -15,7 +15,7 @@
   },
   "roster_snapshot": {
     "path": "roster.json",
-    "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+    "sha256": "d968594281a7c5a7cb87fcc0d54ffe9286ab5e99b56f685f46bfe05d7b947f2f"
   },
   "roster_policy_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "limits": {},
