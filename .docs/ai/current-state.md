@@ -1,6 +1,6 @@
 # Current State
 
-Branch: `feat/four-tool-clean-rename` — local/unpushed.
+Branch: `main` — fast-forwarded from `feat/four-tool-clean-rename` (`24e9cbe`); pushed, in sync with `origin/main`. Rename cutover complete.
 
 ## Plan
 
